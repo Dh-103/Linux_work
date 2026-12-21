@@ -15,6 +15,7 @@
  */
 
 #include "chat.h"
+#include "storage.h"
 
 #include <stdarg.h>
 #include <sys/time.h>
@@ -252,6 +253,31 @@ static void *client_thread(void *arg)
         return NULL;
     }
 
+    /*
+     * 账号校验：msg.text 中携带客户端输入的密码。
+     * 账号不存在时自动注册（首次登录即注册），已存在则校验口令。
+     */
+    {
+        char errtext[256];
+        int is_new = 0;
+        int lr = user_login(name, msg.text, &is_new, errtext, sizeof(errtext));
+
+        if (lr != 0) {
+            chat_msg_t err;
+
+            memset(&err, 0, sizeof(err));
+            err.type = MSG_SYSTEM;
+            snprintf(err.text, TEXT_LEN, "登录失败：%s", errtext);
+            msg_send(fd, &err);
+            close(fd);
+            return NULL;
+        }
+        if (is_new)
+            log_info("新账号 %s 已自动注册", name);
+        stats_note_login();
+        chat_log("[登录] %s (%s:%d)%s", name, ip, port, is_new ? " 新注册" : "");
+    }
+
     /* 第二步：登记到在线用户表 */
     pthread_mutex_lock(&g_mutex);
 
@@ -352,6 +378,8 @@ static void *client_thread(void *arg)
             snprintf(out.from, NAME_LEN, "%s", name);
             snprintf(out.text, TEXT_LEN, "%s", msg.text);
             send_to_all_locked(&out, -1); /* 群聊：转发给所有在线用户（含发送者） */
+            stats_note_msg();
+            chat_log("[群聊] %s: %s", name, msg.text);
         } else if (msg.type == MSG_PRIVATE) {
             int i;
             int found = 0;
@@ -388,6 +416,8 @@ static void *client_thread(void *arg)
                 snprintf(err.text, TEXT_LEN, "用户 %s 不在线", msg.to);
                 msg_send(fd, &err);
             }
+            stats_note_msg();
+            chat_log("[私聊] %s -> %s: %s", name, msg.to, msg.text);
         } else if (msg.type == MSG_LIST) {
             char buf[TEXT_LEN];
             int off;
@@ -415,6 +445,27 @@ static void *client_thread(void *arg)
             }
         } else if (msg.type == MSG_HEARTBEAT) {
             /* 活跃时间已在上方刷新，无需其它处理 */
+        } else if (msg.type == MSG_PASSWD) {
+            /* text 内容为“旧密码 新密码”，由客户端组装 */
+            char oldp[PASS_LEN] = {0};
+            char newp[PASS_LEN] = {0};
+            char errtext[256] = {0};
+            chat_msg_t reply;
+
+            memset(&reply, 0, sizeof(reply));
+            reply.type = MSG_SYSTEM;
+
+            if (sscanf(msg.text, "%63s %63s", oldp, newp) != 2) {
+                snprintf(reply.text, TEXT_LEN, "用法：/passwd 旧密码 新密码");
+                msg_send(fd, &reply);
+            } else if (user_change_pass(name, oldp, newp, errtext, sizeof(errtext)) == 0) {
+                snprintf(reply.text, TEXT_LEN, "密码修改成功");
+                msg_send(fd, &reply);
+                chat_log("[改密] %s", name);
+            } else {
+                snprintf(reply.text, TEXT_LEN, "修改失败：%s", errtext);
+                msg_send(fd, &reply);
+            }
         }
 
         quit = (msg.type == MSG_LOGOUT);
@@ -453,8 +504,10 @@ static void client_unregister(int idx, int session, int fd, const char *name)
 
     close(fd); /* fd 只由本线程关闭 */
 
-    if (removed)
+    if (removed) {
+        chat_log("[下线] %s", name);
         log_info("用户 %s 已下线，当前在线 %d 人", name, left);
+    }
 }
 
 /* ---------------- 心跳线程 ---------------- */
@@ -467,6 +520,7 @@ static void *heartbeat_thread(void *arg)
         int s;
         time_t now;
         int i;
+        int online_now = 0;
 
         for (s = 0; s < SCAN_INTERVAL; s++) {
             sleep(1);
@@ -500,7 +554,12 @@ static void *heartbeat_thread(void *arg)
                      name, g_client_count);
             notice_all_locked(notice);
         }
+        online_now = g_client_count;
         pthread_mutex_unlock(&g_mutex);
+
+        /* 周期性把统计落到文件，并上报给字符设备（未加载驱动时为空操作） */
+        stats_write(online_now);
+        driver_report(online_now);
     }
 
     return NULL;
@@ -566,6 +625,10 @@ static int child_process(void)
     g_client_count = 0;
     g_exit_flag = 0;
     g_child_ret = CHILD_EXIT_NORMAL;
+
+    /* 初始化文件持久化目录，并尝试打开可选字符设备 /dev/chatstat */
+    storage_init();
+    driver_init();
 
     g_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (g_listen_fd < 0) {
@@ -662,6 +725,9 @@ static int child_process(void)
         pthread_join(htid, NULL);
     close(g_listen_fd);
     g_listen_fd = -1;
+
+    stats_write(0);
+    driver_close();
 
     log_info("功能进程退出，返回值 %d（%d 表示请求主进程重启）", g_child_ret, CHILD_EXIT_RESTART);
     return g_child_ret;

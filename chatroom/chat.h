@@ -27,6 +27,15 @@
 #define MAX_CLIENTS 64   /* 最大同时在线人数 */
 #define NAME_LEN 32      /* 昵称最大长度（含 '\0'） */
 #define TEXT_LEN 1024    /* 消息正文最大长度（含 '\0'） */
+#define PASS_LEN 64      /* 密码最大长度（含 '\0'） */
+
+/* 数据目录与文件名（相对于服务器工作目录） */
+#define DATA_DIR "data"     /* 账号、统计信息 */
+#define LOG_DIR "logs"      /* 聊天记录 */
+#define USER_FILE "data/users.txt"    /* 每行：用户名:盐值:口令散列 */
+#define STATS_FILE "data/stats.txt"   /* 在线人数、消息总数、运行时长 */
+#define CHATSTAT_DEV "/dev/chatstat"  /* 字符设备驱动节点（可选） */
+
 
 /* 功能子进程的返回值，主进程据此决定“重启”还是“整体退出” */
 #define CHILD_EXIT_NORMAL 0   /* 正常退出，主进程结束 */
@@ -47,7 +56,8 @@ typedef enum {
     MSG_LIST_ACK,   /* 服务器 -> 客户端：在线用户列表 */
     MSG_SYSTEM,     /* 服务器 -> 客户端：系统通知（上下线、错误提示等） */
     MSG_HEARTBEAT,  /* 心跳包 */
-    MSG_LOGOUT      /* 客户端 -> 服务器：退出登录 */
+    MSG_LOGOUT,     /* 客户端 -> 服务器：退出登录 */
+    MSG_PASSWD      /* 客户端 -> 服务器：修改密码，text 放 "旧密码 新密码" */
 } msg_type_t;
 
 /* 统一的消息结构体：所有通信都收发该结构体 */

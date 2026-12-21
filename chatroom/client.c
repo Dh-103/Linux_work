@@ -33,6 +33,7 @@ static void print_help(void)
     printf("\n=============== 命令说明 ===============\n");
     printf("  直接输入文字        发送群聊消息\n");
     printf("  /to 昵称 消息        发送私聊消息\n");
+    printf("  /passwd 旧 新        修改密码\n");
     printf("  /list               查看在线用户\n");
     printf("  /help               显示本帮助\n");
     printf("  /quit               退出聊天室\n");
@@ -113,6 +114,7 @@ int client_start(const char *ip, int port)
 {
     struct sockaddr_in srv;
     char name[NAME_LEN];
+    char pass[PASS_LEN];
     char line[TEXT_LEN];
     chat_msg_t msg;
     pthread_t tid;
@@ -145,7 +147,7 @@ int client_start(const char *ip, int port)
 
     printf("已连接服务器 %s:%d\n", ip, port);
 
-    /* 输入昵称并登录 */
+    /* 输入昵称并登录（首次使用该昵称时服务器会自动注册） */
     while (1) {
         printf("请输入昵称（不超过 %d 个字符，不含空格）: ", NAME_LEN - 1);
         fflush(stdout);
@@ -160,9 +162,25 @@ int client_start(const char *ip, int port)
         printf("昵称不能为空\n");
     }
 
+    /* 输入密码：登录时放在 msg.text 中发给服务器 */
+    while (1) {
+        printf("请输入密码（不超过 %d 个字符）: ", PASS_LEN - 1);
+        fflush(stdout);
+
+        if (fgets(pass, sizeof(pass), stdin) == NULL) {
+            close(fd);
+            return -1;
+        }
+        trim(pass);
+        if (pass[0] != '\0')
+            break;
+        printf("密码不能为空\n");
+    }
+
     memset(&msg, 0, sizeof(msg));
     msg.type = MSG_LOGIN;
     snprintf(msg.from, NAME_LEN, "%s", name);
+    snprintf(msg.text, TEXT_LEN, "%s", pass);
     if (msg_send(fd, &msg) < 0) {
         printf("登录请求发送失败\n");
         close(fd);
@@ -263,6 +281,34 @@ int client_start(const char *ip, int port)
             snprintf(msg.text, TEXT_LEN, "%s", text);
             if (msg_send(fd, &msg) < 0) {
                 printf("[系统] 消息发送失败，连接可能已断开\n");
+                break;
+            }
+            continue;
+        }
+
+        if (strncmp(line, "/passwd ", 8) == 0) {
+            char *oldp = line + 8;
+            char *newp = strchr(oldp, ' ');
+
+            if (newp == NULL) {
+                printf("用法: /passwd 旧密码 新密码\n");
+                continue;
+            }
+            *newp++ = '\0';
+            trim(oldp);
+            trim(newp);
+
+            if (oldp[0] == '\0' || newp[0] == '\0') {
+                printf("用法: /passwd 旧密码 新密码\n");
+                continue;
+            }
+
+            memset(&msg, 0, sizeof(msg));
+            msg.type = MSG_PASSWD;
+            snprintf(msg.from, NAME_LEN, "%s", name);
+            snprintf(msg.text, TEXT_LEN, "%s %s", oldp, newp);
+            if (msg_send(fd, &msg) < 0) {
+                printf("[系统] 修改密码请求发送失败，连接可能已断开\n");
                 break;
             }
             continue;

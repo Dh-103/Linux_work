@@ -1,0 +1,5 @@
+# 让 Makefile 与 Shell 脚本在 Windows 上检出也保持 LF，
+# 否则 Linux 下 make 会出现 "missing separator"、sh 会出现 bad interpreter
+Makefile        text eol=lf
+*.mk            text eol=lf
+*.sh            text eol=lf

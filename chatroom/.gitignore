@@ -1,0 +1,17 @@
+# 编译产物
+*.o
+server
+client
+driver/*.ko
+driver/*.mod
+driver/*.mod.c
+driver/*.order
+driver/*.symvers
+driver/Module.symvers
+driver/modules.order
+driver/.tmp_versions/
+
+# 运行期数据
+data/
+logs/
+run/
