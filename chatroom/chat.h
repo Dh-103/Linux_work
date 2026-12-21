@@ -1,8 +1,14 @@
 /*
- * chat.h  —— 多人聊天室公共定义
+ * chat.h —— 多人聊天室系统公共定义
  *
- * 服务器：主进程 fork 守护子进程，子进程内多线程（监听 + 客户端处理 + 心跳）
- * 客户端：连接服务器，收线程 + 心跳线程 + 主线程处理键盘输入
+ * 系统由以下源码组成：
+ *   main.c    程序入口，分发 server / client 子命令（最终只生成一个可执行文件 chatroom）
+ *   config.c  读取服务器配置文件
+ *   log.c     线程安全的日志（终端 + 日志文件）
+ *   list.c    在线用户链表
+ *   queue.c   消息队列（互斥锁 + 条件变量 + 信号量）
+ *   server.c  服务器：主进程 fork 守护 + 功能子进程多线程
+ *   client.c  客户端：连接、收线程、心跳线程、命令解析
  */
 
 #ifndef CHAT_H
@@ -18,61 +24,102 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define SERVER_PORT 8888 /* 默认监听端口 */
-#define MAX_CLIENTS 64   /* 最大同时在线人数 */
-#define NAME_LEN 32      /* 昵称最大长度（含 '\0'） */
-#define TEXT_LEN 1024    /* 消息正文最大长度（含 '\0'） */
+#define SERVER_PORT 8888  /* 默认监听端口 */
+#define DEFAULT_MAX_CLIENTS 64 /* 默认最大在线人数 */
+#define DEFAULT_QUEUE_CAP 256  /* 默认消息队列容量 */
+#define NAME_LEN 32       /* 昵称长度（含 '\0'） */
+#define TEXT_LEN 1024     /* 消息正文长度（含 '\0'） */
+#define PATH_LEN 256      /* 文件路径长度 */
+#define FILE_NAME_LEN 128 /* 文件名长度（含 '\0'） */
+#define FILE_CHUNK_LEN TEXT_LEN /* 文件数据块最大长度（复用 text 缓冲区存放二进制数据） */
 
-/* 功能子进程的返回值，主进程据此决定“重启”还是“整体退出” */
-#define CHILD_EXIT_NORMAL 0   /* 正常退出，主进程结束 */
+/* 功能子进程的返回值：主进程据此决定“重启”还是“整体退出” */
+#define CHILD_EXIT_NORMAL 0    /* 正常退出，主进程结束 */
 #define CHILD_EXIT_RESTART 100 /* 请求重启，主进程重新 fork 功能进程 */
-
-/* 心跳相关：客户端每 HEARTBEAT_INTERVAL 秒发一次，服务器超过 CLIENT_TIMEOUT 秒未收到即断开 */
-#define HEARTBEAT_INTERVAL 15
-#define CLIENT_TIMEOUT 60
-#define SCAN_INTERVAL 5 /* 服务器心跳线程的扫描间隔（秒） */
 
 /* 消息类型 */
 typedef enum {
-    MSG_LOGIN = 1,  /* 客户端 -> 服务器：登录，昵称放在 from 中 */
-    MSG_LOGIN_ACK,  /* 服务器 -> 客户端：登录成功 */
-    MSG_GROUP,      /* 群聊消息 */
-    MSG_PRIVATE,    /* 私聊消息，目标昵称放在 to 中 */
-    MSG_LIST,       /* 客户端 -> 服务器：请求在线用户列表 */
-    MSG_LIST_ACK,   /* 服务器 -> 客户端：在线用户列表 */
-    MSG_SYSTEM,     /* 服务器 -> 客户端：系统通知（上下线、错误提示等） */
-    MSG_HEARTBEAT,  /* 心跳包 */
-    MSG_LOGOUT      /* 客户端 -> 服务器：退出登录 */
+    MSG_LOGIN = 1,    /* 客户端 -> 服务器：登录，昵称放在 from 中 */
+    MSG_LOGIN_ACK,    /* 服务器 -> 客户端：登录成功 */
+    MSG_GROUP,        /* 群聊消息 */
+    MSG_PRIVATE,      /* 私聊消息，目标昵称放在 to 中 */
+    MSG_PRIVATE_ECHO, /* 服务器 -> 发送者：私聊回显 */
+    MSG_LIST,         /* 客户端 -> 服务器：请求在线用户列表 */
+    MSG_LIST_ACK,     /* 服务器 -> 客户端：在线用户列表 */
+    MSG_SYSTEM,       /* 服务器 -> 客户端：系统通知 */
+    MSG_HEARTBEAT,    /* 心跳包 */
+    MSG_FILE_META,    /* 文件元信息：客户端->服务器上传；服务器->客户端下载 */
+    MSG_FILE_READY,   /* 服务器 -> 客户端：允许开始发送文件数据 */
+    MSG_FILE_DATA,    /* 文件数据块，text 中存放二进制数据 */
+    MSG_FILE_END,     /* 文件数据发送结束 */
+    MSG_FILE_ACK,     /* 服务器 -> 客户端：上传完成确认 */
+    MSG_FILE_REJECT,  /* 服务器 -> 客户端：上传被拒绝及原因 */
+    MSG_FILE_GET,     /* 客户端 -> 服务器：请求下载服务器上的文件 */
+    MSG_FILE_NOTIFY,  /* 服务器 -> 客户端：文件上传/接收通知 */
+    MSG_LOGOUT        /* 客户端 -> 服务器：退出登录 */
 } msg_type_t;
 
 /* 统一的消息结构体：所有通信都收发该结构体 */
 typedef struct {
     int type;            /* 消息类型 msg_type_t */
     char from[NAME_LEN]; /* 发送者昵称 */
-    char to[NAME_LEN];   /* 私聊目标昵称，群聊时为空 */
-    char text[TEXT_LEN]; /* 消息正文 */
+    char to[NAME_LEN];   /* 私聊/定向文件目标昵称，群发时为空 */
+    char text[TEXT_LEN]; /* 文本消息正文；文件数据帧中存放二进制块 */
+    char file_name[FILE_NAME_LEN]; /* 文件名（不含路径） */
+    int file_size;       /* 文件总大小（字节） */
+    int chunk_seq;       /* 文件数据块序号，从 0 开始 */
+    int chunk_len;       /* 当前数据块有效字节数 */
 } chat_msg_t;
 
-/* 在线用户节点（服务器端固定数组，online == 1 表示该槽位被占用） */
-typedef struct {
-    int fd;                 /* 与该客户端通信的套接字 */
-    int online;             /* 1：在线；0：空槽位 */
-    int session;            /* 会话号，防止槽位复用导致的误操作 */
-    char name[NAME_LEN];    /* 昵称 */
-    char ip[INET_ADDRSTRLEN]; /* 客户端 IP */
-    int port;               /* 客户端端口 */
-    time_t last_active;     /* 最后一次收到数据的时间，用于心跳检测 */
-} client_node_t;
+/*
+ * 从路径中提取安全的文件名（不含目录），拒绝空名、"."、".." 及控制字符。
+ * 返回：0 成功；-1 非法或超长。
+ */
+static inline int safe_basename(const char *in, char *out, size_t outsz)
+{
+    const char *base;
+    const char *p;
+    size_t len;
+
+    if (in == NULL || out == NULL || outsz == 0)
+        return -1;
+    if (in[0] == '\0')
+        return -1;
+
+    base = in;
+    for (p = in; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    }
+    if (base[0] == '\0')
+        return -1;
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+        return -1;
+
+    len = strlen(base);
+    if (len >= outsz)
+        return -1;
+
+    for (p = base; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 32 || c == 127)
+            return -1;
+    }
+
+    memcpy(out, base, len + 1);
+    return 0;
+}
 
 /*
  * 完整收发一个 chat_msg_t。
- * 返回：1 成功；0 对端已关闭；-1 出错。
- * 之所以要循环收发，是因为 TCP 是字节流，一次 send/recv 可能只传一部分。
+ * 返回：1 成功（仅 msg_recv）；0 对端已关闭；-1 出错。
+ * TCP 是字节流，一次 send/recv 可能只传一部分，所以必须循环。
  */
 static inline int msg_send(int fd, const chat_msg_t *msg)
 {
@@ -112,10 +159,10 @@ static inline int msg_recv(int fd, chat_msg_t *msg)
     return 1;
 }
 
-/* server.c 提供的入口：主进程（fork + 守护 + 重启） */
-int server_start(void);
+/* server.c：conf_path 为配置文件路径，不存在时使用默认配置 */
+int server_start(const char *conf_path);
 
-/* client.c 提供的入口 */
+/* client.c：连接服务器并交互 */
 int client_start(const char *ip, int port);
 
 #endif /* CHAT_H */

@@ -1,24 +1,32 @@
 # 多人聊天室系统 Makefile
-# make        : 编译生成 server 与 client
-# make clean  : 清理中间文件与可执行文件
+#   make        : 编译生成最终可执行文件 chatroom
+#   make test   : 编译并运行自动化测试脚本
+#   make pack   : 编译并把源码与可执行文件打包
+#   make clean  : 清理中间文件与可执行文件
 
 CC      = gcc
 CFLAGS  = -Wall -Wextra -O2 -pthread
-TARGETS = server client
-OBJS    = server.o client.o
+TARGET  = chatroom
+OBJS    = main.o server.o client.o config.o log.o list.o queue.o
+HEADERS = chat.h config.h log.h list.h queue.h
 
-all: $(TARGETS)
+all: $(TARGET)
+	@chmod +x scripts/*.sh 2>/dev/null || true
 
-server: server.o
+$(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^
 
-client: client.o
-	$(CC) $(CFLAGS) -o $@ $^
-
-%.o: %.c chat.h
+%.o: %.c $(HEADERS)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-clean:
-	rm -f $(OBJS) $(TARGETS)
+test: all
+	bash scripts/test_chatroom.sh
 
-.PHONY: all clean
+pack: all
+	bash scripts/package.sh
+
+clean:
+	rm -f $(OBJS) $(TARGET) server log.txt
+	rm -rf test_tmp
+
+.PHONY: all test pack clean

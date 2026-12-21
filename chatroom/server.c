@@ -1,66 +1,57 @@
 /*
  * server.c —— 多人聊天室服务器
  *
- * 架构（与报告描述一致）：
+ * 架构（对应报告“研究内容”）：
  *   main()
- *     └── fork()
- *           ├── 父进程：waitpid 等待子进程，按返回值决定重启还是退出（守护）
- *           └── 子进程：功能进程
- *                 ├── 初始化（互斥锁、条件变量、在线用户表、监听套接字）
- *                 ├── 监听线程 listen_thread   ：accept + 为每个客户端创建处理线程
- *                 ├── 客户端线程 client_thread ：收消息、解析、转发
- *                 ├── 心跳线程 heartbeat_thread：摘除长时间无数据的连接
- *                 ├── 控制台线程 console_thread：restart / quit 管理命令
- *                 └── 主线程：条件变量等待退出请求，收尾后返回退出码
+ *     └── server_start(): fork()
+ *           ├── 父进程：waitpid 等待子进程，按返回值/信号决定重启还是退出（守护）
+ *           └── 功能子进程 child_process():
+ *                 ├── 初始化：读取配置、日志、在线用户链表、消息队列（互斥锁+条件变量+信号量）
+ *                 ├── listen_thread    ：accept，为每个客户端创建处理线程
+ *                 ├── client_thread    ：收消息、解析、把转发任务放进消息队列
+ *                 ├── forward_thread   ：从消息队列取任务，群聊/私聊/列表转发
+ *                 ├── heartbeat_thread ：扫描在线链表，摘除心跳超时的连接
+ *                 ├── console_thread   ：restart / quit 管理命令
+ *                 └── 主线程           ：条件变量等待退出请求，收尾释放资源后返回退出码
  */
 
 #include "chat.h"
+#include "config.h"
+#include "list.h"
+#include "log.h"
+#include "queue.h"
 
-#include <stdarg.h>
+#include <limits.h>
 #include <sys/time.h>
 
-#define BACKLOG 16 /* listen 的最大排队长度 */
+#define BACKLOG 64 /* listen 的最大排队长度 */
 
 /* ---------------- 全局数据 ---------------- */
 
-static client_node_t g_clients[MAX_CLIENTS]; /* 在线用户表，受 g_mutex 保护 */
-static int g_client_count = 0;               /* 当前在线人数 */
-static int g_next_session = 1;               /* 会话号发生器 */
+static server_config_t g_cfg;              /* 配置，fork 前读取，子进程继承 */
+static client_list_t g_clients;            /* 在线用户链表，受 g_mutex 保护 */
 
-static int g_listen_fd = -1; /* 监听套接字 */
-static int g_port = SERVER_PORT;
-static pid_t g_child_pid = -1; /* 功能子进程 pid，供主进程转发信号 */
-
-static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER; /* 保护在线用户表与退出标志 */
+static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER; /* 保护在线链表与退出标志 */
+static pthread_mutex_t g_send_mutex = PTHREAD_MUTEX_INITIALIZER; /* 保证发往同一套接字的帧不交错 */
+static pthread_mutex_t g_file_mutex = PTHREAD_MUTEX_INITIALIZER; /* 保护上传文件命名与创建 */
 static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;    /* 线程间退出通知 */
-static int g_exit_flag = 0;                                 /* 1：功能进程准备退出 */
-static int g_child_ret = CHILD_EXIT_NORMAL;                 /* 功能进程的退出码 */
+static pthread_cond_t g_client_cond = PTHREAD_COND_INITIALIZER; /* 等待客户端线程退出 */
 
-/* 信号处理函数中只能改动这两个变量，真正的动作留给主线程 */
+static int g_exit_flag = 0;             /* 1：功能进程准备退出 */
+static int g_child_ret = CHILD_EXIT_NORMAL; /* 功能进程的退出码 */
+static int g_next_session = 1;          /* 会话号发生器 */
+static int g_active_clients = 0;        /* 仍在运行的客户端处理线程数 */
+
+static int g_listen_fd = -1;            /* 监听套接字 */
+static msg_queue_t g_queue;             /* 消息队列 */
+static int g_queue_ready = 0;
+
+/* 信号处理函数中只改动这两个变量，真正的动作留给主线程 */
 static volatile sig_atomic_t g_signal_exit = 0;
 static volatile sig_atomic_t g_signal_restart = 0;
+static volatile sig_atomic_t g_child_pid = -1; /* 功能子进程 pid */
 
 /* ---------------- 基础工具 ---------------- */
-
-/* 带时间戳的日志，便于观察多进程/多线程的运行顺序 */
-static void log_info(const char *fmt, ...)
-{
-    char text[512];
-    char ts[16];
-    time_t now = time(NULL);
-    struct tm tm_now;
-    va_list ap;
-
-    localtime_r(&now, &tm_now);
-    strftime(ts, sizeof(ts), "%H:%M:%S", &tm_now);
-
-    va_start(ap, fmt);
-    vsnprintf(text, sizeof(text), fmt, ap);
-    va_end(ap);
-
-    printf("[%s] %s\n", ts, text);
-    fflush(stdout);
-}
 
 static void on_signal(int sig)
 {
@@ -70,12 +61,11 @@ static void on_signal(int sig)
         g_signal_exit = 1;
 }
 
-/* 主进程收到 SIGUSR2 时转给功能子进程，实现“外部触发重启” */
+/* 主进程收到信号时转发给功能子进程，实现 kill 主进程 = 优雅退出/重启 */
 static void on_parent_signal(int sig)
 {
-    (void)sig;
     if (g_child_pid > 0)
-        kill(g_child_pid, SIGUSR2);
+        kill((pid_t)g_child_pid, sig);
 }
 
 /* 线程同步：设置退出标志并唤醒等待在条件变量上的主线程 */
@@ -93,55 +83,54 @@ static int server_is_exiting(void)
     int v;
 
     pthread_mutex_lock(&g_mutex);
-    v = g_exit_flag;
+    v = g_exit_flag || g_signal_exit || g_signal_restart;
     pthread_mutex_unlock(&g_mutex);
     return v;
 }
 
-/* ---------------- 在线用户表（调用者必须已持有 g_mutex） ---------------- */
-
-static int name_in_use_locked(const char *name)
+/* 多个线程可能同时向同一个客户端发送数据，用 g_send_mutex 保证一帧一帧完整发出 */
+static int safe_send(int fd, const chat_msg_t *msg)
 {
-    int i;
+    int r;
 
-    for (i = 0; i < MAX_CLIENTS; i++) {
-        if (g_clients[i].online && strcmp(g_clients[i].name, name) == 0)
-            return 1;
-    }
-    return 0;
+    pthread_mutex_lock(&g_send_mutex);
+    r = msg_send(fd, msg);
+    pthread_mutex_unlock(&g_send_mutex);
+    return r;
 }
 
-/* 按槽位号 + 会话号定位节点，避免槽位被新用户复用后误伤 */
-static client_node_t *slot_by_session_locked(int idx, int session)
+/* 刷新指定会话的活跃时间（文件上传/下载过程中也要防止被心跳线程误判超时） */
+static void touch_active(int session)
 {
-    if (idx < 0 || idx >= MAX_CLIENTS)
-        return NULL;
-    if (!g_clients[idx].online || g_clients[idx].session != session)
-        return NULL;
-    return &g_clients[idx];
+    client_node_t *p;
+
+    pthread_mutex_lock(&g_mutex);
+    p = list_find_session(&g_clients, session);
+    if (p != NULL)
+        p->last_active = time(NULL);
+    pthread_mutex_unlock(&g_mutex);
 }
 
-/*
- * 广播消息。发送失败的客户端只做“标记离线 + shutdown”，
- * 套接字由它自己的处理线程负责 close，避免多线程同时 close 同一个 fd。
- */
-static void send_to_all_locked(const chat_msg_t *msg, int except_fd)
+/* 发送失败：标记节点失效并 shutdown，套接字仍由它自己的处理线程 close */
+static void mark_dead_locked(client_node_t *node, const char *why)
 {
-    int i;
+    if (node->dead)
+        return;
+    node->dead = 1;
+    shutdown(node->fd, SHUT_RDWR);
+    log_info("向用户 %s 发送数据失败（%s），标记其离线", node->name, why);
+}
 
-    for (i = 0; i < MAX_CLIENTS; i++) {
-        client_node_t *c = &g_clients[i];
+/* 广播消息（调用者必须持有 g_mutex），跳过 dead 节点与 except_session */
+static void send_to_all_locked(const chat_msg_t *msg, int except_session)
+{
+    client_node_t *p;
 
-        if (!c->online || c->fd == except_fd)
+    for (p = g_clients.head; p != NULL; p = p->next) {
+        if (p->dead || p->session == except_session)
             continue;
-
-        if (msg_send(c->fd, msg) < 0) {
-            log_info("向用户 %s 发送数据失败，标记其离线", c->name);
-            c->online = 0;
-            if (g_client_count > 0)
-                g_client_count--;
-            shutdown(c->fd, SHUT_RDWR); /* 唤醒对方处理线程的 recv，由它关闭 fd */
-        }
+        if (safe_send(p->fd, msg) < 0)
+            mark_dead_locked(p, "广播失败");
     }
 }
 
@@ -156,14 +145,333 @@ static void notice_all_locked(const char *text)
     send_to_all_locked(&msg, -1);
 }
 
+/* ---------------- 文件上传/下载处理 ---------------- */
+
+/* 在 upload_dir 中为 base 选择一个不重名的路径并以写方式打开，返回 FILE* */
+static FILE *open_unique_upload(const char *dir, const char *base, char *out, size_t outsz)
+{
+    char ext[64] = "";
+    char stem[FILE_NAME_LEN];
+    const char *dot;
+    size_t slen;
+    int i;
+    FILE *fp = NULL;
+
+    dot = strrchr(base, '.');
+    if (dot != NULL && dot != base && strlen(dot) < sizeof(ext)) {
+        snprintf(ext, sizeof(ext), "%s", dot);
+        slen = (size_t)(dot - base);
+        if (slen >= sizeof(stem))
+            slen = sizeof(stem) - 1;
+        memcpy(stem, base, slen);
+        stem[slen] = '\0';
+    } else {
+        snprintf(stem, sizeof(stem), "%s", base);
+    }
+
+    pthread_mutex_lock(&g_file_mutex);
+    out[0] = '\0';
+    for (i = 0; i < 10000; i++) {
+        int n;
+
+        if (i == 0)
+            n = snprintf(out, outsz, "%s/%s", dir, base);
+        else
+            n = snprintf(out, outsz, "%s/%s_%d%s", dir, stem, i, ext);
+
+        if (n < 0 || (size_t)n >= outsz) {
+            out[0] = '\0';
+            break;
+        }
+        fp = fopen(out, "wb");
+        if (fp != NULL)
+            break;
+        if (errno != EEXIST) {
+            out[0] = '\0';
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_file_mutex);
+    return fp;
+}
+
+static void send_file_reject(int fd, const char *text)
+{
+    chat_msg_t msg;
+
+    memset(&msg, 0, sizeof(msg));
+    msg.type = MSG_FILE_REJECT;
+    snprintf(msg.from, NAME_LEN, "server");
+    snprintf(msg.text, TEXT_LEN, "%s", text);
+    safe_send(fd, &msg);
+}
+
+/*
+ * 处理客户端上传：
+ *   META -> 校验并创建文件 -> READY -> 循环接收 DATA -> END -> 保存并 ACK/通知
+ */
+static void handle_upload(int fd, int session, const char *uploader, const chat_msg_t *meta)
+{
+    char base[FILE_NAME_LEN];
+    char stored[FILE_NAME_LEN];
+    char target[NAME_LEN];
+    char path[PATH_LEN + FILE_NAME_LEN];
+    FILE *fp;
+    long received = 0;
+    long expected;
+    int seq = 0;
+    int ok = 1;
+    chat_msg_t msg;
+
+    memcpy(target, meta->to, NAME_LEN);
+    target[NAME_LEN - 1] = '\0';
+
+    expected = (long)meta->file_size;
+    if (expected <= 0 || expected > g_cfg.max_file_size) {
+        char err[256];
+
+        snprintf(err, sizeof(err), "上传被拒绝：文件大小不合法或超过上限（%ld 字节）",
+                 g_cfg.max_file_size);
+        log_info("拒绝用户 %s 的上传：文件大小 %ld 超出限制", uploader, expected);
+        send_file_reject(fd, err);
+        return;
+    }
+
+    if (safe_basename(meta->file_name, base, sizeof(base)) != 0) {
+        log_info("拒绝用户 %s 的上传：文件名不合法", uploader);
+        send_file_reject(fd, "上传被拒绝：文件名不合法");
+        return;
+    }
+
+    if (target[0] != '\0') {
+        int online;
+
+        pthread_mutex_lock(&g_mutex);
+        online = (list_find_name(&g_clients, target) != NULL);
+        pthread_mutex_unlock(&g_mutex);
+
+        if (!online) {
+            char err[128];
+
+            snprintf(err, sizeof(err), "上传被拒绝：用户 %s 不在线", target);
+            send_file_reject(fd, err);
+            return;
+        }
+    }
+
+    fp = open_unique_upload(g_cfg.upload_dir, base, path, sizeof(path));
+    if (fp == NULL) {
+        log_info("用户 %s 上传失败：无法创建文件（目录 %s）", uploader, g_cfg.upload_dir);
+        send_file_reject(fd, "上传被拒绝：服务器无法创建文件，请检查 upload_dir 权限");
+        return;
+    }
+
+    /* 从保存路径中取出实际文件名（可能因重名加了 _1 后缀） */
+    if (safe_basename(path, stored, sizeof(stored)) != 0) {
+        fclose(fp);
+        unlink(path);
+        send_file_reject(fd, "上传被拒绝：文件名不合法");
+        return;
+    }
+
+    memset(&msg, 0, sizeof(msg));
+    msg.type = MSG_FILE_READY;
+    snprintf(msg.from, NAME_LEN, "server");
+    snprintf(msg.file_name, FILE_NAME_LEN, "%s", stored);
+    msg.file_size = meta->file_size;
+    if (safe_send(fd, &msg) < 0) {
+        fclose(fp);
+        unlink(path);
+        return;
+    }
+
+    /* 接收数据块，直到 MSG_FILE_END 或出错 */
+    while (1) {
+        int r = msg_recv(fd, &msg);
+
+        if (r <= 0) {
+            log_info("用户 %s 上传过程中连接断开", uploader);
+            ok = 0;
+            break;
+        }
+        touch_active(session);
+
+        if (msg.type == MSG_HEARTBEAT)
+            continue;
+        if (msg.type == MSG_FILE_DATA) {
+            if (msg.chunk_seq != seq || msg.chunk_len <= 0 ||
+                msg.chunk_len > FILE_CHUNK_LEN || received + msg.chunk_len > expected) {
+                log_info("用户 %s 上传数据块序号/长度异常（seq=%d, len=%d）", uploader,
+                         msg.chunk_seq, msg.chunk_len);
+                ok = 0;
+                break;
+            }
+            if (fwrite(msg.text, 1, (size_t)msg.chunk_len, fp) != (size_t)msg.chunk_len) {
+                log_info("用户 %s 上传写入文件失败: %s", uploader, strerror(errno));
+                ok = 0;
+                break;
+            }
+            received += msg.chunk_len;
+            seq++;
+        } else if (msg.type == MSG_FILE_END) {
+            break;
+        } else {
+            log_info("用户 %s 上传过程中出现非法消息类型 %d", uploader, msg.type);
+            ok = 0;
+            break;
+        }
+    }
+
+    if (!ok || received != expected) {
+        fclose(fp);
+        unlink(path);
+        send_file_reject(fd, "上传失败：数据传输不完整或中断，服务器已删除未完成文件");
+        log_info("用户 %s 上传 %s 失败，已删除临时文件", uploader, base);
+        return;
+    }
+
+    if (fclose(fp) != 0) {
+        unlink(path);
+        send_file_reject(fd, "上传失败：服务器保存文件出错");
+        return;
+    }
+
+    log_info("用户 %s 上传文件成功：%s（%ld 字节）", uploader, stored, expected);
+
+    /* 上传完成回执 */
+    memset(&msg, 0, sizeof(msg));
+    msg.type = MSG_FILE_ACK;
+    snprintf(msg.from, NAME_LEN, "server");
+    snprintf(msg.file_name, FILE_NAME_LEN, "%s", stored);
+    msg.file_size = (int)expected;
+    snprintf(msg.text, TEXT_LEN, "上传成功：%s（%ld 字节），其他用户可输入 /get %s 下载",
+             stored, expected, stored);
+    safe_send(fd, &msg);
+
+    /* 通过消息队列通知其他用户（群发或定向） */
+    {
+        forward_task_t task;
+
+        memset(&task, 0, sizeof(task));
+        task.type = MSG_FILE_NOTIFY;
+        snprintf(task.from, NAME_LEN, "%s", uploader);
+        snprintf(task.to, NAME_LEN, "%s", target);
+        if (target[0] != '\0')
+            snprintf(task.text, TEXT_LEN, "用户 %s 向你发送了文件 %s（%ld 字节），输入 /get %s 下载",
+                     uploader, stored, expected, stored);
+        else
+            snprintf(task.text, TEXT_LEN, "用户 %s 上传了文件 %s（%ld 字节），输入 /get %s 下载",
+                     uploader, stored, expected, stored);
+        task.sender_session = session;
+        if (queue_push(&g_queue, &task) != 0)
+            log_info("文件通知入队失败（队列已满）: %s", stored);
+    }
+}
+
+/*
+ * 处理客户端下载请求：把 upload_dir 中的文件按 META/DATA/END 帧发给请求者。
+ * 文件找不到或文件名不合法时回送 MSG_SYSTEM 提示。
+ */
+static void handle_download(int fd, int session, const char *username, const chat_msg_t *req)
+{
+    char base[FILE_NAME_LEN];
+    char path[PATH_LEN + FILE_NAME_LEN];
+    struct stat st;
+    FILE *fp;
+    int seq = 0;
+    int ok = 1;
+    chat_msg_t msg;
+
+    if (safe_basename(req->file_name, base, sizeof(base)) != 0) {
+        memset(&msg, 0, sizeof(msg));
+        msg.type = MSG_SYSTEM;
+        snprintf(msg.text, TEXT_LEN, "下载失败：文件名不合法");
+        safe_send(fd, &msg);
+        return;
+    }
+
+    snprintf(path, sizeof(path), "%s/%s", g_cfg.upload_dir, base);
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        log_info("用户 %s 请求下载 %s，但文件不存在", username, base);
+        memset(&msg, 0, sizeof(msg));
+        msg.type = MSG_SYSTEM;
+        snprintf(msg.text, TEXT_LEN, "下载失败：文件 %s 不存在", base);
+        safe_send(fd, &msg);
+        return;
+    }
+    if (st.st_size <= 0 || st.st_size > INT_MAX) {
+        memset(&msg, 0, sizeof(msg));
+        msg.type = MSG_SYSTEM;
+        snprintf(msg.text, TEXT_LEN, "下载失败：文件大小不合法");
+        safe_send(fd, &msg);
+        return;
+    }
+
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        log_info("用户 %s 请求下载 %s，但打开失败: %s", username, base, strerror(errno));
+        memset(&msg, 0, sizeof(msg));
+        msg.type = MSG_SYSTEM;
+        snprintf(msg.text, TEXT_LEN, "下载失败：无法打开文件 %s", base);
+        safe_send(fd, &msg);
+        return;
+    }
+
+    log_info("用户 %s 开始下载文件 %s（%ld 字节）", username, base, (long)st.st_size);
+
+    memset(&msg, 0, sizeof(msg));
+    msg.type = MSG_FILE_META;
+    snprintf(msg.from, NAME_LEN, "server");
+    snprintf(msg.file_name, FILE_NAME_LEN, "%s", base);
+    msg.file_size = (int)st.st_size;
+    if (safe_send(fd, &msg) < 0) {
+        fclose(fp);
+        return;
+    }
+
+    while (1) {
+        char buf[FILE_CHUNK_LEN];
+        size_t n = fread(buf, 1, FILE_CHUNK_LEN, fp);
+
+        if (n == 0) {
+            if (ferror(fp))
+                ok = 0;
+            break;
+        }
+        memset(&msg, 0, sizeof(msg));
+        msg.type = MSG_FILE_DATA;
+        snprintf(msg.from, NAME_LEN, "server");
+        snprintf(msg.file_name, FILE_NAME_LEN, "%s", base);
+        msg.chunk_seq = seq++;
+        msg.chunk_len = (int)n;
+        memcpy(msg.text, buf, n);
+        if (safe_send(fd, &msg) < 0) {
+            ok = 0;
+            break;
+        }
+        touch_active(session);
+    }
+    fclose(fp);
+
+    if (ok) {
+        memset(&msg, 0, sizeof(msg));
+        msg.type = MSG_FILE_END;
+        snprintf(msg.from, NAME_LEN, "server");
+        snprintf(msg.file_name, FILE_NAME_LEN, "%s", base);
+        msg.chunk_seq = seq;
+        safe_send(fd, &msg);
+        log_info("用户 %s 下载文件 %s 完成", username, base);
+    } else {
+        log_info("用户 %s 下载文件 %s 中断", username, base);
+    }
+}
+
 /* ---------------- 监听线程 ---------------- */
 
 typedef struct {
     int fd;
     struct sockaddr_in addr;
 } client_arg_t;
-
-static void client_unregister(int idx, int session, int fd, const char *name);
 
 static void *client_thread(void *arg);
 
@@ -189,7 +497,7 @@ static void *listen_thread(void *arg)
             break;
         }
 
-        /* 给写给该客户端的 send 加上超时，防止个别客户端卡住拖死整个服务器 */
+        /* 给 send 加 5 秒超时，防止个别客户端卡住拖死整个服务器 */
         tv.tv_sec = 5;
         tv.tv_usec = 0;
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -225,7 +533,7 @@ static void *client_thread(void *arg)
     int port;
     chat_msg_t msg;
     char name[NAME_LEN] = {0};
-    int idx = -1;
+    int registered = 0;
     int session = 0;
     int r;
 
@@ -233,74 +541,74 @@ static void *client_thread(void *arg)
     port = ntohs(ca->addr.sin_port);
     free(ca);
 
+    pthread_mutex_lock(&g_mutex);
+    g_active_clients++;
+    pthread_mutex_unlock(&g_mutex);
+
     /* 第一步：等待登录消息 */
     r = msg_recv(fd, &msg);
-    if (r <= 0 || msg.type != MSG_LOGIN) {
-        close(fd);
-        return NULL;
-    }
+    if (r <= 0 || msg.type != MSG_LOGIN)
+        goto finish;
 
+    msg.from[NAME_LEN - 1] = '\0';
+    msg.text[TEXT_LEN - 1] = '\0';
     snprintf(name, sizeof(name), "%s", msg.from);
+
     if (name[0] == '\0' || strpbrk(name, " \t\r\n") != NULL) {
         chat_msg_t err;
 
         memset(&err, 0, sizeof(err));
         err.type = MSG_SYSTEM;
         snprintf(err.text, TEXT_LEN, "昵称为空或包含空白字符，登录失败");
-        msg_send(fd, &err);
-        close(fd);
-        return NULL;
+        safe_send(fd, &err);
+        goto finish;
     }
 
-    /* 第二步：登记到在线用户表 */
+    /* 第二步：登记到在线用户链表 */
     pthread_mutex_lock(&g_mutex);
 
-    if (name_in_use_locked(name)) {
+    if (list_find_name(&g_clients, name) != NULL) {
         pthread_mutex_unlock(&g_mutex);
         chat_msg_t err;
 
         memset(&err, 0, sizeof(err));
         err.type = MSG_SYSTEM;
         snprintf(err.text, TEXT_LEN, "昵称 %s 已被占用，请换一个", name);
-        msg_send(fd, &err);
-        close(fd);
-        return NULL;
+        safe_send(fd, &err);
+        goto finish;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (!g_clients[i].online) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx < 0) {
+    if (g_clients.count >= g_cfg.max_clients) {
         pthread_mutex_unlock(&g_mutex);
         chat_msg_t err;
 
         memset(&err, 0, sizeof(err));
         err.type = MSG_SYSTEM;
-        snprintf(err.text, TEXT_LEN, "聊天室已满（最多 %d 人），请稍后再试", MAX_CLIENTS);
-        msg_send(fd, &err);
-        close(fd);
-        return NULL;
+        snprintf(err.text, TEXT_LEN, "聊天室已满（最多 %d 人），请稍后再试", g_cfg.max_clients);
+        safe_send(fd, &err);
+        goto finish;
     }
 
     {
-        client_node_t *c = &g_clients[idx];
+        client_node_t *node = (client_node_t *)calloc(1, sizeof(client_node_t));
 
-        memset(c, 0, sizeof(*c));
-        c->fd = fd;
-        c->online = 1;
-        c->session = g_next_session++;
-        c->last_active = time(NULL);
-        snprintf(c->name, NAME_LEN, "%s", name);
-        snprintf(c->ip, sizeof(c->ip), "%s", ip);
-        c->port = port;
-        g_client_count++;
-        session = c->session;
+        if (node == NULL) {
+            pthread_mutex_unlock(&g_mutex);
+            goto finish;
+        }
+        node->fd = fd;
+        node->session = g_next_session++;
+        node->dead = 0;
+        snprintf(node->name, NAME_LEN, "%s", name);
+        snprintf(node->ip, sizeof(node->ip), "%s", ip);
+        node->port = port;
+        node->last_active = time(NULL);
+        list_add(&g_clients, node);
+        session = node->session;
+        registered = 1;
     }
 
-    log_info("用户 %s (%s:%d) 登录成功，当前在线 %d 人", name, ip, port, g_client_count);
+    log_info("用户 %s (%s:%d) 登录成功，当前在线 %d 人", name, ip, port, g_clients.count);
 
     /* 登录回执 */
     {
@@ -309,155 +617,223 @@ static void *client_thread(void *arg)
         memset(&ack, 0, sizeof(ack));
         ack.type = MSG_LOGIN_ACK;
         snprintf(ack.from, NAME_LEN, "server");
-        snprintf(ack.text, TEXT_LEN, "欢迎 %s 加入聊天室，当前在线 %d 人", name, g_client_count);
-        msg_send(fd, &ack);
+        snprintf(ack.text, TEXT_LEN, "欢迎 %s 加入聊天室，当前在线 %d 人", name, g_clients.count);
+        safe_send(fd, &ack);
     }
 
-    /* 广播上线通知（自己也会收到，方便确认） */
+    /* 广播上线通知 */
     {
         char notice[TEXT_LEN];
 
-        snprintf(notice, sizeof(notice), "用户 %s 进入聊天室，当前在线 %d 人", name, g_client_count);
+        snprintf(notice, sizeof(notice), "用户 %s 进入聊天室，当前在线 %d 人", name, g_clients.count);
         notice_all_locked(notice);
     }
 
     pthread_mutex_unlock(&g_mutex);
 
-    /* 第三步：消息循环 */
+    /* 第三步：消息循环，解析后放入消息队列，由转发线程统一处理 */
     while (1) {
         client_node_t *self;
-        int quit;
+        forward_task_t task;
+        int pushed = 0;
 
         r = msg_recv(fd, &msg);
         if (r <= 0) {
             log_info("用户 %s 的连接已断开", name);
             break;
         }
+        msg.from[NAME_LEN - 1] = '\0';
+        msg.to[NAME_LEN - 1] = '\0';
+        msg.text[TEXT_LEN - 1] = '\0';
+        msg.file_name[FILE_NAME_LEN - 1] = '\0';
 
         pthread_mutex_lock(&g_mutex);
-
-        self = slot_by_session_locked(idx, session);
-        if (self == NULL) {
-            /* 已被心跳线程判定超时并摘除，直接收尾 */
+        self = list_find_session(&g_clients, session);
+        if (self == NULL || self->dead) {
             pthread_mutex_unlock(&g_mutex);
             break;
         }
         self->last_active = time(NULL); /* 收到任何消息都视为活跃 */
+        pthread_mutex_unlock(&g_mutex);
 
-        if (msg.type == MSG_GROUP) {
+        if (msg.type == MSG_LOGOUT) {
+            log_info("用户 %s 退出聊天室", name);
+            break;
+        }
+        if (msg.type == MSG_HEARTBEAT)
+            continue;
+
+        /* 文件上传与下载会占用当前客户端连接顺序传输，直接在客户端线程内处理 */
+        if (msg.type == MSG_FILE_META) {
+            handle_upload(fd, session, name, &msg);
+            continue;
+        }
+        if (msg.type == MSG_FILE_GET) {
+            handle_download(fd, session, name, &msg);
+            continue;
+        }
+
+        if (msg.type != MSG_GROUP && msg.type != MSG_PRIVATE && msg.type != MSG_LIST)
+            continue;
+
+        memset(&task, 0, sizeof(task));
+        task.type = msg.type;
+        snprintf(task.from, NAME_LEN, "%s", name);
+        snprintf(task.to, NAME_LEN, "%s", msg.to);
+        snprintf(task.text, TEXT_LEN, "%s", msg.text);
+        task.sender_session = session;
+        pushed = queue_push(&g_queue, &task);
+
+        if (pushed != 0) {
+            chat_msg_t err;
+
+            memset(&err, 0, sizeof(err));
+            err.type = MSG_SYSTEM;
+            snprintf(err.text, TEXT_LEN, "服务器繁忙（消息队列已满），本条消息未转发");
+            safe_send(fd, &err);
+        }
+    }
+
+finish:
+    if (registered) {
+        client_node_t *removed = NULL;
+
+        pthread_mutex_lock(&g_mutex);
+        if (list_remove_session(&g_clients, session, &removed)) {
+            free(removed);
+            {
+                char notice[TEXT_LEN];
+
+                snprintf(notice, sizeof(notice), "用户 %s 离开聊天室，当前在线 %d 人", name,
+                         g_clients.count);
+                notice_all_locked(notice);
+            }
+            log_info("用户 %s 已下线，当前在线 %d 人", name, g_clients.count);
+        }
+        pthread_mutex_unlock(&g_mutex);
+    }
+
+    close(fd); /* fd 只由本线程关闭 */
+
+    pthread_mutex_lock(&g_mutex);
+    g_active_clients--;
+    pthread_cond_broadcast(&g_client_cond);
+    pthread_mutex_unlock(&g_mutex);
+
+    return NULL;
+}
+
+/* ---------------- 消息转发线程 ---------------- */
+
+static void *forward_thread(void *arg)
+{
+    forward_task_t task;
+
+    (void)arg;
+
+    while (queue_pop(&g_queue, &task)) {
+        pthread_mutex_lock(&g_mutex);
+
+        if (task.type == MSG_GROUP) {
             chat_msg_t out;
 
             memset(&out, 0, sizeof(out));
             out.type = MSG_GROUP;
-            snprintf(out.from, NAME_LEN, "%s", name);
-            snprintf(out.text, TEXT_LEN, "%s", msg.text);
-            send_to_all_locked(&out, -1); /* 群聊：转发给所有在线用户（含发送者） */
-        } else if (msg.type == MSG_PRIVATE) {
-            int i;
-            int found = 0;
+            snprintf(out.from, NAME_LEN, "%s", task.from);
+            snprintf(out.text, TEXT_LEN, "%s", task.text);
+            /* 群聊：转发给除发送者外的所有在线用户 */
+            send_to_all_locked(&out, task.sender_session);
+        } else if (task.type == MSG_PRIVATE) {
+            client_node_t *target = list_find_name(&g_clients, task.to);
+            client_node_t *sender = list_find_session(&g_clients, task.sender_session);
 
-            for (i = 0; i < MAX_CLIENTS; i++) {
-                client_node_t *t = &g_clients[i];
-
-                if (!t->online || strcmp(t->name, msg.to) != 0)
-                    continue;
-
+            if (target != NULL) {
                 chat_msg_t out;
 
                 memset(&out, 0, sizeof(out));
                 out.type = MSG_PRIVATE;
-                snprintf(out.from, NAME_LEN, "%s", name);
-                snprintf(out.to, NAME_LEN, "%s", msg.to);
-                snprintf(out.text, TEXT_LEN, "%s", msg.text);
-                if (msg_send(t->fd, &out) < 0) {
-                    log_info("私聊投递给 %s 失败，标记其离线", t->name);
-                    t->online = 0;
-                    if (g_client_count > 0)
-                        g_client_count--;
-                    shutdown(t->fd, SHUT_RDWR);
-                }
-                found = 1;
-                break;
-            }
+                snprintf(out.from, NAME_LEN, "%s", task.from);
+                snprintf(out.to, NAME_LEN, "%s", task.to);
+                snprintf(out.text, TEXT_LEN, "%s", task.text);
 
-            if (!found) {
+                if (safe_send(target->fd, &out) < 0) {
+                    mark_dead_locked(target, "私聊投递失败");
+                } else if (sender != NULL && sender != target && !sender->dead) {
+                    chat_msg_t echo;
+
+                    memset(&echo, 0, sizeof(echo));
+                    echo.type = MSG_PRIVATE_ECHO;
+                    snprintf(echo.from, NAME_LEN, "%s", task.from);
+                    snprintf(echo.to, NAME_LEN, "%s", task.to);
+                    snprintf(echo.text, TEXT_LEN, "%s", task.text);
+                    if (safe_send(sender->fd, &echo) < 0)
+                        mark_dead_locked(sender, "私聊回显失败");
+                }
+            } else if (sender != NULL && !sender->dead) {
                 chat_msg_t err;
 
                 memset(&err, 0, sizeof(err));
                 err.type = MSG_SYSTEM;
-                snprintf(err.text, TEXT_LEN, "用户 %s 不在线", msg.to);
-                msg_send(fd, &err);
+                snprintf(err.text, TEXT_LEN, "用户 %s 不在线", task.to);
+                if (safe_send(sender->fd, &err) < 0)
+                    mark_dead_locked(sender, "错误提示发送失败");
             }
-        } else if (msg.type == MSG_LIST) {
-            char buf[TEXT_LEN];
-            int off;
-            int i;
+        } else if (task.type == MSG_FILE_NOTIFY) {
+            chat_msg_t out;
 
-            off = snprintf(buf, sizeof(buf), "在线用户（%d 人）: ", g_client_count);
-            for (i = 0; i < MAX_CLIENTS; i++) {
-                if (!g_clients[i].online)
-                    continue;
-                if (off >= (int)sizeof(buf) - NAME_LEN)
-                    break;
-                off += snprintf(buf + off, sizeof(buf) - (size_t)off, "%s ", g_clients[i].name);
+            memset(&out, 0, sizeof(out));
+            out.type = MSG_FILE_NOTIFY;
+            snprintf(out.from, NAME_LEN, "server");
+            snprintf(out.text, TEXT_LEN, "%s", task.text);
+
+            if (task.to[0] != '\0') {
+                client_node_t *target = list_find_name(&g_clients, task.to);
+
+                if (target != NULL) {
+                    if (safe_send(target->fd, &out) < 0)
+                        mark_dead_locked(target, "文件通知发送失败");
+                } else {
+                    log_info("文件通知失败：用户 %s 已不在线", task.to);
+                }
+            } else {
+                send_to_all_locked(&out, task.sender_session);
             }
-            if (g_client_count == 0)
-                snprintf(buf + off, sizeof(buf) - (size_t)off, "(无)");
+        } else if (task.type == MSG_LIST) {
+            client_node_t *sender = list_find_session(&g_clients, task.sender_session);
 
-            {
-                chat_msg_t ack;
+            if (sender != NULL && !sender->dead) {
+                char buf[TEXT_LEN];
+                int off;
+                client_node_t *p;
 
-                memset(&ack, 0, sizeof(ack));
-                ack.type = MSG_LIST_ACK;
-                snprintf(ack.from, NAME_LEN, "server");
-                snprintf(ack.text, TEXT_LEN, "%s", buf);
-                msg_send(fd, &ack);
+                off = snprintf(buf, sizeof(buf), "在线用户（%d 人）: ", g_clients.count);
+                for (p = g_clients.head; p != NULL; p = p->next) {
+                    if (p->dead)
+                        continue;
+                    if (off >= (int)sizeof(buf) - NAME_LEN)
+                        break;
+                    off += snprintf(buf + off, sizeof(buf) - (size_t)off, "%s ", p->name);
+                }
+                {
+                    chat_msg_t ack;
+
+                    memset(&ack, 0, sizeof(ack));
+                    ack.type = MSG_LIST_ACK;
+                    snprintf(ack.from, NAME_LEN, "server");
+                    snprintf(ack.text, TEXT_LEN, "%s", buf);
+                    if (safe_send(sender->fd, &ack) < 0)
+                        mark_dead_locked(sender, "列表发送失败");
+                }
             }
-        } else if (msg.type == MSG_HEARTBEAT) {
-            /* 活跃时间已在上方刷新，无需其它处理 */
         }
 
-        quit = (msg.type == MSG_LOGOUT);
         pthread_mutex_unlock(&g_mutex);
-
-        if (quit) {
-            log_info("用户 %s 退出聊天室", name);
-            break;
-        }
     }
 
-    client_unregister(idx, session, fd, name);
     return NULL;
 }
 
-/* 下线：从在线表中摘除并广播，最后关闭自己的套接字 */
-static void client_unregister(int idx, int session, int fd, const char *name)
-{
-    int removed = 0;
-    int left = 0;
-    char notice[TEXT_LEN];
-    client_node_t *c;
-
-    pthread_mutex_lock(&g_mutex);
-    c = slot_by_session_locked(idx, session);
-    if (c != NULL) {
-        c->online = 0;
-        if (g_client_count > 0)
-            g_client_count--;
-        removed = 1;
-        left = g_client_count;
-        snprintf(notice, sizeof(notice), "用户 %s 离开聊天室，当前在线 %d 人", name, left);
-        notice_all_locked(notice);
-    }
-    pthread_mutex_unlock(&g_mutex);
-
-    close(fd); /* fd 只由本线程关闭 */
-
-    if (removed)
-        log_info("用户 %s 已下线，当前在线 %d 人", name, left);
-}
-
-/* ---------------- 心跳线程 ---------------- */
+/* ---------------- 心跳检测线程 ---------------- */
 
 static void *heartbeat_thread(void *arg)
 {
@@ -466,9 +842,10 @@ static void *heartbeat_thread(void *arg)
     while (1) {
         int s;
         time_t now;
-        int i;
+        client_node_t *p;
 
-        for (s = 0; s < SCAN_INTERVAL; s++) {
+        /* 分秒睡眠，便于及时响应退出请求 */
+        for (s = 0; s < g_cfg.scan_interval; s++) {
             sleep(1);
             if (server_is_exiting())
                 return NULL;
@@ -477,28 +854,16 @@ static void *heartbeat_thread(void *arg)
         now = time(NULL);
 
         pthread_mutex_lock(&g_mutex);
-        for (i = 0; i < MAX_CLIENTS; i++) {
-            client_node_t *c = &g_clients[i];
-            char name[NAME_LEN];
-            char notice[TEXT_LEN];
-
-            if (!c->online)
+        for (p = g_clients.head; p != NULL; p = p->next) {
+            if (p->dead)
                 continue;
-            if (now - c->last_active <= CLIENT_TIMEOUT)
+            if (now - p->last_active <= g_cfg.client_timeout)
                 continue;
 
-            snprintf(name, sizeof(name), "%s", c->name);
-            log_info("用户 %s 已 %ld 秒无数据，判定心跳超时并断开", name,
-                     (long)(now - c->last_active));
-
-            c->online = 0;
-            if (g_client_count > 0)
-                g_client_count--;
-            shutdown(c->fd, SHUT_RDWR);
-
-            snprintf(notice, sizeof(notice), "用户 %s 心跳超时，已被服务器断开，当前在线 %d 人",
-                     name, g_client_count);
-            notice_all_locked(notice);
+            log_info("用户 %s 已 %ld 秒无数据，判定心跳超时并断开", p->name,
+                     (long)(now - p->last_active));
+            p->dead = 1;
+            shutdown(p->fd, SHUT_RDWR); /* 该用户处理线程会摘除节点并广播离开 */
         }
         pthread_mutex_unlock(&g_mutex);
     }
@@ -544,33 +909,51 @@ static int child_process(void)
     struct sigaction sa;
     pthread_t ltid;
     pthread_t htid;
+    pthread_t ftid;
     pthread_t ctid;
-    int hb_ok = 0;
+    int listen_ok = 0;
+    int heartbeat_ok = 0;
+    int forward_ok = 0;
     int on = 1;
     struct sockaddr_in addr;
 
+    g_child_pid = getpid();
+
     /* 客户端异常断开时写操作会触发 SIGPIPE，忽略它，让 send 返回 -1 */
     signal(SIGPIPE, SIG_IGN);
-
-    g_child_pid = getpid();
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGUSR2, &sa, NULL); /* kill -USR2 可让功能进程重启 */
+    sigaction(SIGUSR2, &sa, NULL); /* 重启请求 */
 
-    /* 初始化：在线用户表、退出标志（互斥锁、条件变量为静态初始化） */
-    memset(g_clients, 0, sizeof(g_clients));
-    g_client_count = 0;
+    /* 初始化：在线链表、退出标志 */
+    list_init(&g_clients);
     g_exit_flag = 0;
     g_child_ret = CHILD_EXIT_NORMAL;
+    g_next_session = 1;
+    g_active_clients = 0;
+    g_signal_exit = 0;
+    g_signal_restart = 0;
+
+    /* 准备上传文件保存目录 */
+    if (mkdir(g_cfg.upload_dir, 0755) != 0 && errno != EEXIST)
+        log_info("警告：创建上传目录 %s 失败: %s", g_cfg.upload_dir, strerror(errno));
+
+    /* 初始化消息队列：互斥锁 + 条件变量 + 信号量 */
+    if (queue_init(&g_queue, g_cfg.queue_capacity) != 0) {
+        log_info("初始化消息队列失败");
+        return CHILD_EXIT_NORMAL;
+    }
+    g_queue_ready = 1;
+    log_info("消息队列初始化完成，容量 %d（信号量统计空槽位）", g_cfg.queue_capacity);
 
     g_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (g_listen_fd < 0) {
         log_info("创建监听套接字失败: %s", strerror(errno));
-        return CHILD_EXIT_NORMAL;
+        goto cleanup_all;
     }
 
     setsockopt(g_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
@@ -578,35 +961,40 @@ static int child_process(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)g_port);
+    addr.sin_port = htons((uint16_t)g_cfg.port);
 
     if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        log_info("bind 端口 %d 失败: %s", g_port, strerror(errno));
-        close(g_listen_fd);
-        return CHILD_EXIT_NORMAL;
+        log_info("bind 端口 %d 失败: %s", g_cfg.port, strerror(errno));
+        goto cleanup_all;
     }
 
     if (listen(g_listen_fd, BACKLOG) < 0) {
         log_info("listen 失败: %s", strerror(errno));
-        close(g_listen_fd);
-        return CHILD_EXIT_NORMAL;
+        goto cleanup_all;
     }
 
-    log_info("聊天服务器已启动，监听 0.0.0.0:%d（功能进程 pid=%d）", g_port, getpid());
+    log_info("聊天服务器已启动，监听 0.0.0.0:%d，最大在线 %d 人（功能进程 pid=%d）",
+             g_cfg.port, g_cfg.max_clients, getpid());
     log_info("输入 restart 重启功能进程，输入 quit 关闭服务器");
+
+    if (pthread_create(&ftid, NULL, forward_thread, NULL) != 0) {
+        log_info("创建消息转发线程失败");
+        goto cleanup_all;
+    }
+    forward_ok = 1;
 
     if (pthread_create(&ltid, NULL, listen_thread, NULL) != 0) {
         log_info("创建监听线程失败");
-        close(g_listen_fd);
-        return CHILD_EXIT_NORMAL;
+        goto cleanup_all;
     }
+    listen_ok = 1;
+
     if (pthread_create(&htid, NULL, heartbeat_thread, NULL) != 0) {
         log_info("创建心跳线程失败");
-        hb_ok = 0;
-        thread_syn_flag_set(CHILD_EXIT_NORMAL);
-    } else {
-        hb_ok = 1;
+        goto cleanup_all;
     }
+    heartbeat_ok = 1;
+
     if (pthread_create(&ctid, NULL, console_thread, NULL) == 0)
         pthread_detach(ctid);
 
@@ -635,33 +1023,65 @@ static int child_process(void)
 
     log_info("开始关闭聊天服务器...");
 
-    /* 通知所有在线用户并断开（套接字仍由各客户端线程关闭） */
+cleanup_all:
+    /* 1. 停止消息队列，唤醒并等待转发线程退出 */
+    if (g_queue_ready)
+        queue_stop(&g_queue);
+    if (forward_ok)
+        pthread_join(ftid, NULL);
+
+    /* 2. 唤醒并等待监听线程退出 */
+    if (g_listen_fd >= 0)
+        shutdown(g_listen_fd, SHUT_RDWR);
+    if (listen_ok)
+        pthread_join(ltid, NULL);
+    if (heartbeat_ok)
+        pthread_join(htid, NULL);
+
+    /* 3. 通知所有在线用户并断开，清空在线链表 */
     pthread_mutex_lock(&g_mutex);
     {
         chat_msg_t bye;
-        int i;
+        client_node_t *p;
 
         memset(&bye, 0, sizeof(bye));
         bye.type = MSG_SYSTEM;
         snprintf(bye.text, TEXT_LEN, "服务器正在关闭，连接即将断开");
 
-        for (i = 0; i < MAX_CLIENTS; i++) {
-            if (!g_clients[i].online)
+        for (p = g_clients.head; p != NULL; p = p->next) {
+            if (p->dead)
                 continue;
-            msg_send(g_clients[i].fd, &bye);
-            g_clients[i].online = 0;
-            shutdown(g_clients[i].fd, SHUT_RDWR);
+            safe_send(p->fd, &bye);
+            p->dead = 1;
+            shutdown(p->fd, SHUT_RDWR);
         }
-        g_client_count = 0;
+        list_clear(&g_clients);
     }
     pthread_mutex_unlock(&g_mutex);
 
-    shutdown(g_listen_fd, SHUT_RDWR); /* 唤醒阻塞在 accept 的监听线程 */
-    pthread_join(ltid, NULL);
-    if (hb_ok)
-        pthread_join(htid, NULL);
-    close(g_listen_fd);
-    g_listen_fd = -1;
+    /* 4. 等待所有客户端处理线程收尾（最多 5 秒） */
+    {
+        struct timespec ts;
+
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 5;
+        pthread_mutex_lock(&g_mutex);
+        while (g_active_clients > 0) {
+            if (pthread_cond_timedwait(&g_client_cond, &g_mutex, &ts) == ETIMEDOUT)
+                break;
+        }
+        pthread_mutex_unlock(&g_mutex);
+    }
+
+    /* 5. 释放队列与监听套接字 */
+    if (g_queue_ready) {
+        queue_destroy(&g_queue);
+        g_queue_ready = 0;
+    }
+    if (g_listen_fd >= 0) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+    }
 
     log_info("功能进程退出，返回值 %d（%d 表示请求主进程重启）", g_child_ret, CHILD_EXIT_RESTART);
     return g_child_ret;
@@ -669,23 +1089,41 @@ static int child_process(void)
 
 /* ---------------- 主进程：fork + 守护 ---------------- */
 
-int server_start(void)
+int server_start(const char *conf_path)
 {
     pid_t pid;
+    int loaded;
+
+    config_defaults(&g_cfg);
+    loaded = (config_load(conf_path, &g_cfg) == 0);
+
+    if (log_init(g_cfg.log_file) != 0)
+        fprintf(stderr, "警告：无法打开日志文件 %s，日志只输出到终端\n", g_cfg.log_file);
+
+    if (loaded)
+        log_info("已加载配置文件 %s（端口 %d，最大在线 %d，队列容量 %d，心跳 %ds/超时 %ds，上传目录 %s，文件上限 %ld 字节）",
+                 conf_path, g_cfg.port, g_cfg.max_clients, g_cfg.queue_capacity,
+                 g_cfg.heartbeat_interval, g_cfg.client_timeout, g_cfg.upload_dir,
+                 g_cfg.max_file_size);
+    else
+        log_info("未找到配置文件 %s，使用默认配置（端口 %d，最大在线 %d）",
+                 conf_path != NULL ? conf_path : "", g_cfg.port, g_cfg.max_clients);
 
     log_info("主进程启动 (pid=%d)", getpid());
 
     pid = fork();
     if (pid < 0) {
         log_info("fork 失败: %s", strerror(errno));
+        log_close();
         return 1;
     }
     if (pid == 0)
         exit(child_process()); /* 功能子进程 */
 
-    /* 父进程只做守护：终端信号交给子进程处理，自己等待子进程结束 */
-    signal(SIGINT, SIG_IGN);
-    signal(SIGTERM, SIG_IGN);
+    /* 父进程只做守护：把 SIGINT/SIGTERM/SIGUSR2 转发给功能子进程 */
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_parent_signal);
+    signal(SIGTERM, on_parent_signal);
     signal(SIGUSR2, on_parent_signal);
     g_child_pid = pid;
 
@@ -697,6 +1135,7 @@ int server_start(void)
             if (errno == EINTR)
                 continue;
             log_info("waitpid 失败: %s", strerror(errno));
+            log_close();
             return 1;
         }
 
@@ -717,6 +1156,7 @@ int server_start(void)
         pid = fork();
         if (pid < 0) {
             log_info("重启时 fork 失败: %s", strerror(errno));
+            log_close();
             return 1;
         }
         if (pid == 0)
@@ -724,17 +1164,6 @@ int server_start(void)
         g_child_pid = pid;
     }
 
+    log_close();
     return 0;
-}
-
-int main(int argc, char *argv[])
-{
-    if (argc > 1) {
-        int p = atoi(argv[1]);
-
-        if (p > 0 && p < 65536)
-            g_port = p;
-    }
-
-    return server_start();
 }
