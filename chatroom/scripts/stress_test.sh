@@ -16,7 +16,10 @@ echo "开始压测：$N 个客户端 -> $IP:$PORT"
 i=1
 while [ "$i" -le "$N" ]; do
     (
-        printf 'user%s\npass%s\n我是 user%s 的压测消息\n/list\n/quit\n' "$i" "$i" "$i" \
+        # 输入序列：2-注册、用户名、密码，随后 1-登录、用户名、密码，再发消息
+        # 账号已存在时注册会失败，但客户端会继续进入登录流程，不影响压测
+        printf '2\nuser%s\npass%s\n1\nuser%s\npass%s\n我是 user%s 的压测消息\n/list\n/quit\n' \
+            "$i" "$i" "$i" "$i" "$i" \
             | ./client "$IP" "$PORT" > "/tmp/chat_client_$i.log" 2>&1
     ) &
     i=$((i + 1))

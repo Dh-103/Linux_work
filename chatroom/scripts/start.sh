@@ -16,12 +16,13 @@ if [ ! -x ./server ]; then
 fi
 
 PORT=${1:-8888}
-nohup ./server "$PORT" < /dev/null >> logs/server.out 2>&1 &
+MAXUSERS=${2:-64}
+nohup ./server "$PORT" "$MAXUSERS" < /dev/null >> logs/server.out 2>&1 &
 echo $! > "$PIDFILE"
 sleep 1
 
 if kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-    echo "服务器已启动，pid=$(cat "$PIDFILE")，监听端口 $PORT"
+    echo "服务器已启动，pid=$(cat "$PIDFILE")，监听端口 $PORT，最大在线 $MAXUSERS 人"
     echo "日志文件：logs/server.out"
 else
     echo "服务器启动失败，请查看 logs/server.out"

@@ -1,12 +1,13 @@
 /*
- * storage.c —— 文件持久化与字符设备上报的实现
+ * storage.c —— SQLite3 账号数据库 + 文件持久化 + 字符设备上报
  *
  * 设计说明（可在报告中引用）：
- *   - 账号文件每条记录为 “用户名:盐值:口令散列”，口令用加盐 FNV-1a 散列保存，
- *     不存明文；盐值取自 /dev/urandom，保证同名口令散列不同。
+ *   - 账号保存在 SQLite3 数据库 data/chat.db 的 users 表中，字段为：
+ *       name(唯一) / salt(盐值) / hash(加盐散列) / created_at(注册时间)
+ *     数据库只保存散列，不保存明文密码；盐值取自 /dev/urandom。
+ *   - 所有数据库操作都在 g_lock 保护下串行执行；连接使用 SQLite 默认的
+ *     serialized 线程模式，多客户端线程并发调用本模块不会互相踩踏。
  *   - 聊天记录按天写入 logs/chat-YYYYMMDD.log，用追加方式打开。
- *   - users.txt / stats.txt / 日志文件的读写都由 g_lock 保护，
- *     多个客户端线程并发调用本模块时不会互相踩踏，这就是“文件也是临界资源”。
  *   - /dev/chatstat 是可选的内核模块，打不开时所有上报退化为空操作，
  *     保证未加载驱动的机器也能正常运行主程序。
  */
@@ -17,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sqlite3.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +31,8 @@
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static sqlite3 *g_db = NULL;            /* 账号数据库连接 */
+
 static unsigned long g_msg_total = 0;   /* 启动以来的消息总数 */
 static unsigned long g_login_total = 0; /* 启动以来的登录次数 */
 static time_t g_start_time = 0;         /* 进程启动时刻，用于计算运行时长 */
@@ -40,6 +44,17 @@ static void ensure_dir(const char *path)
 {
     if (mkdir(path, 0755) < 0 && errno != EEXIST)
         fprintf(stderr, "创建目录 %s 失败: %s\n", path, strerror(errno));
+}
+
+static void set_err(char *err, size_t errlen, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (err == NULL || errlen == 0)
+        return;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
 }
 
 static uint64_t fnv1a(const char *data, size_t len)
@@ -119,54 +134,69 @@ static int pass_valid(const char *pass)
     return 1;
 }
 
-static void trim_eol(char *s)
+/* 打开数据库并建表（调用者必须已持有 g_lock） */
+static int db_init_locked(void)
 {
-    size_t n = strlen(s);
+    const char *sql =
+        "CREATE TABLE IF NOT EXISTS users ("
+        "  id         INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  name       TEXT UNIQUE NOT NULL,"
+        "  salt       TEXT NOT NULL,"
+        "  hash       TEXT NOT NULL,"
+        "  created_at INTEGER NOT NULL"
+        ");";
+    char *emsg = NULL;
 
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r'))
-        s[--n] = '\0';
-}
-
-/*
- * 在 users.txt 中查找用户（调用者必须已持有 g_lock）。
- * 找到返回 1 并填 salt/hash，找不到返回 0。
- */
-static int find_user_locked(const char *name, char *salt, size_t saltlen,
-                            char *hash, size_t hashlen)
-{
-    FILE *fp = fopen(USER_FILE, "r");
-    char line[512];
-    int found = 0;
-
-    if (fp == NULL)
+    if (g_db != NULL)
         return 0;
 
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        char *p1, *p2;
+    if (sqlite3_open(USER_DB, &g_db) != SQLITE_OK) {
+        fprintf(stderr, "打开数据库 %s 失败: %s\n", USER_DB, sqlite3_errmsg(g_db));
+        sqlite3_close(g_db);
+        g_db = NULL;
+        return -1;
+    }
+    sqlite3_busy_timeout(g_db, 3000);
 
-        trim_eol(line);
-        if (line[0] == '\0')
-            continue;
+    if (sqlite3_exec(g_db, sql, NULL, NULL, &emsg) != SQLITE_OK) {
+        fprintf(stderr, "创建 users 表失败: %s\n", emsg != NULL ? emsg : "unknown");
+        sqlite3_free(emsg);
+        sqlite3_close(g_db);
+        g_db = NULL;
+        return -1;
+    }
+    return 0;
+}
 
-        p1 = strchr(line, ':');
-        if (p1 == NULL)
-            continue;
-        *p1 = '\0';
-        if (strcmp(line, name) != 0)
-            continue;
+/* 查询某个账号的盐值与散列（调用者必须已持有 g_lock）
+ * 返回：1 找到；0 不存在；-1 出错 */
+static int query_user_locked(const char *name, char *salt, size_t saltlen,
+                             char *hash, size_t hashlen)
+{
+    sqlite3_stmt *st = NULL;
+    int rc;
+    int found = 0;
 
-        p2 = strchr(p1 + 1, ':');
-        if (p2 == NULL)
-            continue;
-        *p2 = '\0';
+    rc = sqlite3_prepare_v2(g_db, "SELECT salt, hash FROM users WHERE name = ?;",
+                            -1, &st, NULL);
+    if (rc != SQLITE_OK)
+        return -1;
 
-        snprintf(salt, saltlen, "%s", p1 + 1);
-        snprintf(hash, hashlen, "%s", p2 + 1);
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        const unsigned char *s = sqlite3_column_text(st, 0);
+        const unsigned char *h = sqlite3_column_text(st, 1);
+
+        snprintf(salt, saltlen, "%s", s != NULL ? (const char *)s : "");
+        snprintf(hash, hashlen, "%s", h != NULL ? (const char *)h : "");
         found = 1;
-        break;
+    } else if (rc != SQLITE_DONE) {
+        found = -1;
     }
 
-    fclose(fp);
+    sqlite3_finalize(st);
     return found;
 }
 
@@ -176,63 +206,133 @@ int storage_init(void)
 {
     ensure_dir(DATA_DIR);
     ensure_dir(LOG_DIR);
+
     g_start_time = time(NULL);
     g_msg_total = 0;
     g_login_total = 0;
+
+    pthread_mutex_lock(&g_lock);
+    db_init_locked();
+    pthread_mutex_unlock(&g_lock);
+
     return 0;
 }
 
-int user_login(const char *name, const char *pass, int *is_new,
-               char *err, size_t errlen)
+int user_register(const char *name, const char *pass, char *err, size_t errlen)
 {
+    sqlite3_stmt *st = NULL;
     char salt[32] = {0};
     char hash[32] = {0};
-    char calc[32] = {0};
-    int ret = 0;
-
-    if (is_new != NULL)
-        *is_new = 0;
+    char old_salt[32] = {0};
+    char old_hash[32] = {0};
+    int ret = -1;
+    int rc;
 
     if (!name_valid(name)) {
-        if (err != NULL)
-            snprintf(err, errlen, "用户名不合法（不能为空、不能含冒号或空白、长度小于 %d）",
-                     NAME_LEN);
+        set_err(err, errlen, "用户名不合法（不能为空、不能含冒号或空白、长度小于 %d）",
+                NAME_LEN);
         return -1;
     }
     if (!pass_valid(pass)) {
-        if (err != NULL)
-            snprintf(err, errlen, "密码不合法（不能为空且长度小于 %d）", PASS_LEN);
+        set_err(err, errlen, "密码不合法（不能为空且长度小于 %d）", PASS_LEN);
         return -1;
     }
 
     pthread_mutex_lock(&g_lock);
 
-    if (find_user_locked(name, salt, sizeof(salt), hash, sizeof(hash))) {
-        hash_pass(salt, pass, calc, sizeof(calc));
-        if (strcmp(calc, hash) != 0) {
-            if (err != NULL)
-                snprintf(err, errlen, "账号 %s 已存在，密码错误", name);
-            ret = -2;
-        }
-    } else {
-        /* 首次登录即注册 */
-        FILE *fp;
-
-        make_salt(salt, sizeof(salt));
-        hash_pass(salt, pass, calc, sizeof(calc));
-        fp = fopen(USER_FILE, "a");
-        if (fp == NULL) {
-            if (err != NULL)
-                snprintf(err, errlen, "无法写入账号文件: %s", strerror(errno));
-            ret = -1;
-        } else {
-            fprintf(fp, "%s:%s:%s\n", name, salt, calc);
-            fclose(fp);
-            if (is_new != NULL)
-                *is_new = 1;
-        }
+    if (db_init_locked() != 0) {
+        set_err(err, errlen, "数据库不可用");
+        goto out;
     }
 
+    rc = query_user_locked(name, old_salt, sizeof(old_salt),
+                           old_hash, sizeof(old_hash));
+    if (rc == 1) {
+        set_err(err, errlen, "账号 %s 已存在", name);
+        ret = -2;
+        goto out;
+    }
+    if (rc < 0) {
+        set_err(err, errlen, "查询数据库失败");
+        goto out;
+    }
+
+    make_salt(salt, sizeof(salt));
+    hash_pass(salt, pass, hash, sizeof(hash));
+
+    rc = sqlite3_prepare_v2(g_db,
+            "INSERT INTO users(name, salt, hash, created_at) VALUES(?, ?, ?, ?);",
+            -1, &st, NULL);
+    if (rc != SQLITE_OK) {
+        set_err(err, errlen, "写入数据库失败: %s", sqlite3_errmsg(g_db));
+        goto out;
+    }
+
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, salt, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, hash, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)time(NULL));
+
+    rc = sqlite3_step(st);
+    if (rc != SQLITE_DONE) {
+        set_err(err, errlen, "注册失败: %s", sqlite3_errmsg(g_db));
+        goto out;
+    }
+
+    ret = 0;
+
+out:
+    if (st != NULL)
+        sqlite3_finalize(st);
+    pthread_mutex_unlock(&g_lock);
+    return ret;
+}
+
+int user_login(const char *name, const char *pass, char *err, size_t errlen)
+{
+    char salt[32] = {0};
+    char hash[32] = {0};
+    char calc[32] = {0};
+    int ret = -1;
+    int rc;
+
+    if (!name_valid(name)) {
+        set_err(err, errlen, "用户名不合法");
+        return -1;
+    }
+    if (!pass_valid(pass)) {
+        set_err(err, errlen, "密码不能为空且长度小于 %d", PASS_LEN);
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_lock);
+
+    if (db_init_locked() != 0) {
+        set_err(err, errlen, "数据库不可用");
+        goto out;
+    }
+
+    rc = query_user_locked(name, salt, sizeof(salt), hash, sizeof(hash));
+    if (rc == 0) {
+        set_err(err, errlen, "账号 %s 不存在，请先注册", name);
+        ret = -3;
+        goto out;
+    }
+    if (rc < 0) {
+        set_err(err, errlen, "查询数据库失败");
+        goto out;
+    }
+
+    hash_pass(salt, pass, calc, sizeof(calc));
+    if (strcmp(calc, hash) != 0) {
+        set_err(err, errlen, "账号 %s 密码错误", name);
+        ret = -2;
+        goto out;
+    }
+
+    ret = 0;
+
+out:
     pthread_mutex_unlock(&g_lock);
     return ret;
 }
@@ -245,31 +345,35 @@ int user_change_pass(const char *name, const char *oldp, const char *newp,
     char calc[32] = {0};
     char new_salt[32] = {0};
     char new_hash[32] = {0};
-    FILE *in = NULL;
-    FILE *out = NULL;
-    char line[512];
-    int found = 0;
+    sqlite3_stmt *st = NULL;
     int ret = -1;
-    char tmp[] = "data/users.tmp";
+    int rc;
 
     if (!name_valid(name) || !pass_valid(oldp) || !pass_valid(newp)) {
-        if (err != NULL)
-            snprintf(err, errlen, "参数不合法");
+        set_err(err, errlen, "参数不合法");
         return -1;
     }
 
     pthread_mutex_lock(&g_lock);
 
-    if (!find_user_locked(name, salt, sizeof(salt), hash, sizeof(hash))) {
-        if (err != NULL)
-            snprintf(err, errlen, "账号 %s 不存在", name);
+    if (db_init_locked() != 0) {
+        set_err(err, errlen, "数据库不可用");
+        goto out;
+    }
+
+    rc = query_user_locked(name, salt, sizeof(salt), hash, sizeof(hash));
+    if (rc == 0) {
+        set_err(err, errlen, "账号 %s 不存在", name);
+        goto out;
+    }
+    if (rc < 0) {
+        set_err(err, errlen, "查询数据库失败");
         goto out;
     }
 
     hash_pass(salt, oldp, calc, sizeof(calc));
     if (strcmp(calc, hash) != 0) {
-        if (err != NULL)
-            snprintf(err, errlen, "旧密码错误");
+        set_err(err, errlen, "旧密码错误");
         ret = -2;
         goto out;
     }
@@ -277,57 +381,34 @@ int user_change_pass(const char *name, const char *oldp, const char *newp,
     make_salt(new_salt, sizeof(new_salt));
     hash_pass(new_salt, newp, new_hash, sizeof(new_hash));
 
-    in = fopen(USER_FILE, "r");
-    out = fopen(tmp, "w");
-    if (in == NULL || out == NULL) {
-        if (err != NULL)
-            snprintf(err, errlen, "无法读写账号文件: %s", strerror(errno));
+    rc = sqlite3_prepare_v2(g_db,
+            "UPDATE users SET salt = ?, hash = ? WHERE name = ?;",
+            -1, &st, NULL);
+    if (rc != SQLITE_OK) {
+        set_err(err, errlen, "更新数据库失败: %s", sqlite3_errmsg(g_db));
         goto out;
     }
 
-    while (fgets(line, sizeof(line), in) != NULL) {
-        char copy[512];
-        char *p1;
+    sqlite3_bind_text(st, 1, new_salt, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, new_hash, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, name, -1, SQLITE_TRANSIENT);
 
-        snprintf(copy, sizeof(copy), "%s", line);
-        trim_eol(copy);
-        p1 = strchr(copy, ':');
-        if (p1 != NULL) {
-            *p1 = '\0';
-            if (strcmp(copy, name) == 0) {
-                fprintf(out, "%s:%s:%s\n", name, new_salt, new_hash);
-                found = 1;
-                continue;
-            }
-        }
-        fputs(line, out);
-    }
-
-    if (!found) {
-        if (err != NULL)
-            snprintf(err, errlen, "账号 %s 不存在", name);
+    rc = sqlite3_step(st);
+    if (rc != SQLITE_DONE) {
+        set_err(err, errlen, "修改密码失败: %s", sqlite3_errmsg(g_db));
         goto out;
     }
 
     ret = 0;
 
 out:
-    if (in != NULL)
-        fclose(in);
-    if (out != NULL)
-        fclose(out);
-    if (ret == 0) {
-        if (rename(tmp, USER_FILE) < 0) {
-            if (err != NULL)
-                snprintf(err, errlen, "更新账号文件失败: %s", strerror(errno));
-            ret = -1;
-        }
-    } else {
-        remove(tmp);
-    }
+    if (st != NULL)
+        sqlite3_finalize(st);
     pthread_mutex_unlock(&g_lock);
     return ret;
 }
+
+/* ---------------- 聊天记录与统计 ---------------- */
 
 void chat_log(const char *fmt, ...)
 {

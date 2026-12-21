@@ -138,6 +138,25 @@ int client_start(const char *ip, int port)
         return -1;
     }
 
+    /*
+     * 需求（七）：客户端主动绑定本地端口 0，由内核自动选择一个
+     * 未被占用的端口作为源端口，并打印出来。
+     */
+    {
+        struct sockaddr_in local;
+        socklen_t llen = sizeof(local);
+
+        memset(&local, 0, sizeof(local));
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_ANY);
+        local.sin_port = 0;
+        if (bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0 &&
+            getsockname(fd, (struct sockaddr *)&local, &llen) == 0) {
+            printf("本机自动分配的源端口: %u\n",
+                   (unsigned)ntohs(local.sin_port));
+        }
+    }
+
     if (connect(fd, (struct sockaddr *)&srv, sizeof(srv)) < 0) {
         perror("connect");
         fprintf(stderr, "无法连接服务器 %s:%d\n", ip, port);
@@ -147,7 +166,66 @@ int client_start(const char *ip, int port)
 
     printf("已连接服务器 %s:%d\n", ip, port);
 
-    /* 输入昵称并登录（首次使用该昵称时服务器会自动注册） */
+    /* 需求（二）：进入聊天室前先选择登录还是注册新账号 */
+    for (;;) {
+        char choice[16];
+
+        printf("请选择：1-登录  2-注册新账号\n> ");
+        fflush(stdout);
+        if (fgets(choice, sizeof(choice), stdin) == NULL) {
+            close(fd);
+            return -1;
+        }
+        trim(choice);
+
+        if (strcmp(choice, "1") == 0)
+            break;
+
+        if (strcmp(choice, "2") == 0) {
+            chat_msg_t rmsg;
+            chat_msg_t rack;
+
+            printf("注册用户名（不超过 %d 个字符，不含空格）: ", NAME_LEN - 1);
+            fflush(stdout);
+            if (fgets(name, sizeof(name), stdin) == NULL) {
+                close(fd);
+                return -1;
+            }
+            trim(name);
+
+            printf("设置密码（不超过 %d 个字符）: ", PASS_LEN - 1);
+            fflush(stdout);
+            if (fgets(pass, sizeof(pass), stdin) == NULL) {
+                close(fd);
+                return -1;
+            }
+            trim(pass);
+
+            memset(&rmsg, 0, sizeof(rmsg));
+            rmsg.type = MSG_REG;
+            snprintf(rmsg.from, NAME_LEN, "%s", name);
+            snprintf(rmsg.text, TEXT_LEN, "%s", pass);
+
+            if (msg_send(fd, &rmsg) < 0) {
+                printf("注册请求发送失败\n");
+                close(fd);
+                return -1;
+            }
+
+            memset(&rack, 0, sizeof(rack));
+            if (msg_recv(fd, &rack) <= 0) {
+                printf("注册失败：服务器无响应\n");
+                close(fd);
+                return -1;
+            }
+            printf("[系统] %s\n", rack.text);
+            break;  /* 注册完成后进入登录流程 */
+        }
+
+        printf("请输入 1 或 2\n");
+    }
+
+    /* 输入昵称并登录（账号必须已注册） */
     while (1) {
         printf("请输入昵称（不超过 %d 个字符，不含空格）: ", NAME_LEN - 1);
         fflush(stdout);

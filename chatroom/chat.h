@@ -32,7 +32,7 @@
 /* 数据目录与文件名（相对于服务器工作目录） */
 #define DATA_DIR "data"     /* 账号、统计信息 */
 #define LOG_DIR "logs"      /* 聊天记录 */
-#define USER_FILE "data/users.txt"    /* 每行：用户名:盐值:口令散列 */
+#define USER_DB "data/chat.db"        /* SQLite3 数据库：保存账号信息 */
 #define STATS_FILE "data/stats.txt"   /* 在线人数、消息总数、运行时长 */
 #define CHATSTAT_DEV "/dev/chatstat"  /* 字符设备驱动节点（可选） */
 
@@ -57,7 +57,9 @@ typedef enum {
     MSG_SYSTEM,     /* 服务器 -> 客户端：系统通知（上下线、错误提示等） */
     MSG_HEARTBEAT,  /* 心跳包 */
     MSG_LOGOUT,     /* 客户端 -> 服务器：退出登录 */
-    MSG_PASSWD      /* 客户端 -> 服务器：修改密码，text 放 "旧密码 新密码" */
+    MSG_PASSWD,     /* 客户端 -> 服务器：修改密码，text 放 "旧密码 新密码" */
+    MSG_REG,        /* 客户端 -> 服务器：注册账号，from=用户名，text=密码 */
+    MSG_REG_ACK     /* 服务器 -> 客户端：注册结果 */
 } msg_type_t;
 
 /* 统一的消息结构体：所有通信都收发该结构体 */

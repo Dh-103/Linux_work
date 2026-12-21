@@ -30,6 +30,7 @@ static int g_next_session = 1;               /* 会话号发生器 */
 
 static int g_listen_fd = -1; /* 监听套接字 */
 static int g_port = SERVER_PORT;
+static int g_max_clients = MAX_CLIENTS;   /* 允许同时登录的最大账号数 */
 static pid_t g_child_pid = -1; /* 功能子进程 pid，供主进程转发信号 */
 
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER; /* 保护在线用户表与退出标志 */
@@ -234,11 +235,41 @@ static void *client_thread(void *arg)
     port = ntohs(ca->addr.sin_port);
     free(ca);
 
-    /* 第一步：等待登录消息 */
-    r = msg_recv(fd, &msg);
-    if (r <= 0 || msg.type != MSG_LOGIN) {
-        close(fd);
-        return NULL;
+    /*
+     * 第一步：登录前的准备。
+     * 客户端可以在登录之前先发注册请求（MSG_REG），服务器处理完注册后
+     * 继续等待同一个连接上的登录消息（MSG_LOGIN）。
+     */
+    for (;;) {
+        r = msg_recv(fd, &msg);
+        if (r <= 0) {
+            close(fd);
+            return NULL;
+        }
+
+        if (msg.type == MSG_REG) {
+            char errtext[256] = {0};
+            chat_msg_t ack;
+
+            memset(&ack, 0, sizeof(ack));
+            snprintf(name, sizeof(name), "%s", msg.from);
+
+            if (user_register(name, msg.text, errtext, sizeof(errtext)) == 0) {
+                ack.type = MSG_REG_ACK;
+                snprintf(ack.text, TEXT_LEN, "注册成功，请登录");
+                log_info("新账号 %s 注册成功", name);
+                chat_log("[注册] %s", name);
+            } else {
+                ack.type = MSG_SYSTEM;
+                snprintf(ack.text, TEXT_LEN, "注册失败：%s", errtext);
+                log_info("账号 %s 注册失败：%s", name, errtext);
+            }
+            msg_send(fd, &ack);
+            continue;
+        }
+
+        if (msg.type == MSG_LOGIN)
+            break;
     }
 
     snprintf(name, sizeof(name), "%s", msg.from);
@@ -255,27 +286,24 @@ static void *client_thread(void *arg)
 
     /*
      * 账号校验：msg.text 中携带客户端输入的密码。
-     * 账号不存在时自动注册（首次登录即注册），已存在则校验口令。
+     * 账号必须已经注册过（由 MSG_REG 创建），密码必须正确。
      */
     {
-        char errtext[256];
-        int is_new = 0;
-        int lr = user_login(name, msg.text, &is_new, errtext, sizeof(errtext));
+        char errtext[256] = {0};
 
-        if (lr != 0) {
+        if (user_login(name, msg.text, errtext, sizeof(errtext)) != 0) {
             chat_msg_t err;
 
             memset(&err, 0, sizeof(err));
             err.type = MSG_SYSTEM;
             snprintf(err.text, TEXT_LEN, "登录失败：%s", errtext);
             msg_send(fd, &err);
+            log_info("登录被拒绝：%s（%s）", name, errtext);
             close(fd);
             return NULL;
         }
-        if (is_new)
-            log_info("新账号 %s 已自动注册", name);
         stats_note_login();
-        chat_log("[登录] %s (%s:%d)%s", name, ip, port, is_new ? " 新注册" : "");
+        chat_log("[登录] %s (%s:%d)", name, ip, port);
     }
 
     /* 第二步：登记到在线用户表 */
@@ -293,7 +321,7 @@ static void *client_thread(void *arg)
         return NULL;
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
+    for (int i = 0; i < g_max_clients; i++) {
         if (!g_clients[i].online) {
             idx = i;
             break;
@@ -305,7 +333,7 @@ static void *client_thread(void *arg)
 
         memset(&err, 0, sizeof(err));
         err.type = MSG_SYSTEM;
-        snprintf(err.text, TEXT_LEN, "聊天室已满（最多 %d 人），请稍后再试", MAX_CLIENTS);
+        snprintf(err.text, TEXT_LEN, "聊天室已满（最多 %d 人），请稍后再试", g_max_clients);
         msg_send(fd, &err);
         close(fd);
         return NULL;
@@ -641,12 +669,37 @@ static int child_process(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)g_port);
 
-    if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        log_info("bind 端口 %d 失败: %s", g_port, strerror(errno));
-        close(g_listen_fd);
-        return CHILD_EXIT_NORMAL;
+    /*
+     * 需求（七）：端口被占用时自动向后寻找可用端口。
+     * 从指定端口开始最多尝试 20 个，找到后把实际端口回写到 g_port，
+     * 客户端用日志里打印的实际端口连接即可。
+     */
+    {
+        int try_port;
+        int bound = 0;
+
+        for (try_port = g_port; try_port < g_port + 20 && try_port < 65536; try_port++) {
+            addr.sin_port = htons((uint16_t)try_port);
+            if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                if (try_port != g_port)
+                    log_info("端口 %d 已被占用，自动改用 %d", g_port, try_port);
+                g_port = try_port;
+                bound = 1;
+                break;
+            }
+            if (errno != EADDRINUSE) {
+                log_info("bind 端口 %d 失败: %s", try_port, strerror(errno));
+                close(g_listen_fd);
+                return CHILD_EXIT_NORMAL;
+            }
+        }
+
+        if (!bound) {
+            log_info("从 %d 开始连续 20 个端口都被占用，启动失败", g_port);
+            close(g_listen_fd);
+            return CHILD_EXIT_NORMAL;
+        }
     }
 
     if (listen(g_listen_fd, BACKLOG) < 0) {
@@ -655,7 +708,8 @@ static int child_process(void)
         return CHILD_EXIT_NORMAL;
     }
 
-    log_info("聊天服务器已启动，监听 0.0.0.0:%d（功能进程 pid=%d）", g_port, getpid());
+    log_info("聊天服务器已启动，监听 0.0.0.0:%d（功能进程 pid=%d，最大在线 %d 人）",
+             g_port, getpid(), g_max_clients);
     log_info("输入 restart 重启功能进程，输入 quit 关闭服务器");
 
     if (pthread_create(&ltid, NULL, listen_thread, NULL) != 0) {
@@ -800,6 +854,14 @@ int main(int argc, char *argv[])
 
         if (p > 0 && p < 65536)
             g_port = p;
+    }
+
+    /* 需求（五）：最大同时在线账号数可以在命令行指定，不能超过数组容量 */
+    if (argc > 2) {
+        int m = atoi(argv[2]);
+
+        if (m > 0 && m <= MAX_CLIENTS)
+            g_max_clients = m;
     }
 
     return server_start();

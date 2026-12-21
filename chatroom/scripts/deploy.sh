@@ -2,6 +2,12 @@
 # 一键部署：清理 -> 编译主程序 -> 可选编译驱动 -> 启动
 cd "$(dirname "$0")/.." || exit 1
 
+echo "==> 检查 SQLite3 开发包"
+if ! echo '#include <sqlite3.h>' | gcc -E - >/dev/null 2>&1; then
+    echo "    缺少 libsqlite3-dev，请执行: sudo apt install libsqlite3-dev"
+    exit 1
+fi
+
 echo "==> 清理并编译主程序"
 make clean >/dev/null 2>&1
 make || exit 1
