@@ -84,15 +84,37 @@ pass "服务器启动成功"
     < "$TMP/alice.in" > "$TMP/alice.out" 2>&1 &
 APID=$!
 sleep 0.4
+# 先注册 alice/123456（已注册过时服务器会返回“已存在”，客户端回到菜单继续）
+echo "2" >&3
+sleep 0.2
 echo "alice" >&3
+sleep 0.2
+echo "123456" >&3
 sleep 0.5
+# 再登录
+echo "1" >&3
+sleep 0.2
+echo "alice" >&3
+sleep 0.2
+echo "123456" >&3
+sleep 0.6
 
 # 客户端 bob
 ( cd "$TMP" && exec "$ROOT/chatroom" client 127.0.0.1 "$PORT" ) \
     < "$TMP/bob.in" > "$TMP/bob.out" 2>&1 &
 BPID=$!
 sleep 0.4
+echo "2" >&4
+sleep 0.2
 echo "bob" >&4
+sleep 0.2
+echo "123456" >&4
+sleep 0.5
+echo "1" >&4
+sleep 0.2
+echo "bob" >&4
+sleep 0.2
+echo "123456" >&4
 sleep 0.7
 
 # 群聊

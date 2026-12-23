@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 make
 
 NAME="多人聊天室系统源码及可执行文件"
-FILES="main.c server.c client.c config.c log.c list.c queue.c chat.h config.h log.h list.h queue.h Makefile chatroom.conf chatroom scripts"
+FILES="main.c server.c client.c config.c log.c list.c queue.c storage.c chat.h config.h log.h list.h queue.h storage.h Makefile chatroom.conf chatroom scripts driver"
 
 rm -f "$NAME.rar" "$NAME.zip"
 

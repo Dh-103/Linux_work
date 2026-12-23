@@ -20,6 +20,7 @@
 #include "list.h"
 #include "log.h"
 #include "queue.h"
+#include "storage.h"
 
 #include <limits.h>
 #include <sys/time.h>
@@ -545,13 +546,44 @@ static void *client_thread(void *arg)
     g_active_clients++;
     pthread_mutex_unlock(&g_mutex);
 
-    /* 第一步：等待登录消息 */
-    r = msg_recv(fd, &msg);
-    if (r <= 0 || msg.type != MSG_LOGIN)
-        goto finish;
+    /*
+     * 第一步：登录前的握手。
+     * 客户端可以先在同一个连接上发 MSG_REG 注册账号，服务器处理完回执后
+     * 继续等待 MSG_LOGIN；账号必须已注册且密码正确。
+     */
+    for (;;) {
+        r = msg_recv(fd, &msg);
+        if (r <= 0)
+            goto finish;
 
-    msg.from[NAME_LEN - 1] = '\0';
-    msg.text[TEXT_LEN - 1] = '\0';
+        msg.from[NAME_LEN - 1] = '\0';
+        msg.text[TEXT_LEN - 1] = '\0';
+
+        if (msg.type == MSG_REG) {
+            char errtext[256] = {0};
+            char regname[NAME_LEN];
+            chat_msg_t ack;
+
+            snprintf(regname, sizeof(regname), "%s", msg.from);
+            memset(&ack, 0, sizeof(ack));
+            if (user_register(regname, msg.text, errtext, sizeof(errtext)) == 0) {
+                ack.type = MSG_REG_ACK;
+                snprintf(ack.text, TEXT_LEN, "注册成功，请登录");
+                log_info("新账号 %s 注册成功", regname);
+            } else {
+                ack.type = MSG_SYSTEM;
+                snprintf(ack.text, TEXT_LEN, "注册失败：%s", errtext);
+                log_info("账号 %s 注册失败：%s", regname, errtext);
+            }
+            if (safe_send(fd, &ack) < 0)
+                goto finish;
+            continue;
+        }
+
+        if (msg.type == MSG_LOGIN)
+            break;
+    }
+
     snprintf(name, sizeof(name), "%s", msg.from);
 
     if (name[0] == '\0' || strpbrk(name, " \t\r\n") != NULL) {
@@ -562,6 +594,23 @@ static void *client_thread(void *arg)
         snprintf(err.text, TEXT_LEN, "昵称为空或包含空白字符，登录失败");
         safe_send(fd, &err);
         goto finish;
+    }
+
+    /* 账号密码校验：msg.text 中携带客户端输入的密码 */
+    {
+        char errtext[256] = {0};
+
+        if (user_login(name, msg.text, errtext, sizeof(errtext)) != 0) {
+            chat_msg_t err;
+
+            memset(&err, 0, sizeof(err));
+            err.type = MSG_SYSTEM;
+            snprintf(err.text, TEXT_LEN, "登录失败：%s", errtext);
+            safe_send(fd, &err);
+            log_info("登录被拒绝：%s（%s）", name, errtext);
+            goto finish;
+        }
+        stats_note_login();
     }
 
     /* 第二步：登记到在线用户链表 */
@@ -828,6 +877,15 @@ static void *forward_thread(void *arg)
         }
 
         pthread_mutex_unlock(&g_mutex);
+
+        /* 聊天内容同时写入 logs/chat-YYYYMMDD.log，并累计消息数用于统计 */
+        if (task.type == MSG_GROUP) {
+            chat_log("[群聊] %s: %s", task.from, task.text);
+            stats_note_msg();
+        } else if (task.type == MSG_PRIVATE) {
+            chat_log("[私聊] %s -> %s: %s", task.from, task.to, task.text);
+            stats_note_msg();
+        }
     }
 
     return NULL;
@@ -841,6 +899,7 @@ static void *heartbeat_thread(void *arg)
 
     while (1) {
         int s;
+        int online_now;
         time_t now;
         client_node_t *p;
 
@@ -865,7 +924,12 @@ static void *heartbeat_thread(void *arg)
             p->dead = 1;
             shutdown(p->fd, SHUT_RDWR); /* 该用户处理线程会摘除节点并广播离开 */
         }
+        online_now = g_clients.count;
         pthread_mutex_unlock(&g_mutex);
+
+        /* 定期把在线人数写入 data/stats.txt 与 /dev/chatstat（无驱动时自动降级） */
+        stats_write(online_now);
+        driver_report(online_now);
     }
 
     return NULL;
@@ -942,6 +1006,12 @@ static int child_process(void)
     if (mkdir(g_cfg.upload_dir, 0755) != 0 && errno != EEXIST)
         log_info("警告：创建上传目录 %s 失败: %s", g_cfg.upload_dir, strerror(errno));
 
+    /* 初始化账号数据库（SQLite3）与可选的字符设备上报 */
+    storage_init();
+    driver_init();
+    log_info("账号数据库 %s 已就绪，字符设备 %s %s", USER_DB, CHATSTAT_DEV,
+             "已连接（未加载驱动时自动降级）");
+
     /* 初始化消息队列：互斥锁 + 条件变量 + 信号量 */
     if (queue_init(&g_queue, g_cfg.queue_capacity) != 0) {
         log_info("初始化消息队列失败");
@@ -961,11 +1031,34 @@ static int child_process(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)g_cfg.port);
 
-    if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        log_info("bind 端口 %d 失败: %s", g_cfg.port, strerror(errno));
-        goto cleanup_all;
+    /*
+     * 端口冲突时自动向后寻找可用端口：从配置端口开始最多尝试 20 个，
+     * 成功后把实际端口回写到 g_cfg.port，日志里打印出来供客户端连接。
+     */
+    {
+        int try_port;
+        int bound = 0;
+
+        for (try_port = g_cfg.port; try_port < g_cfg.port + 20 && try_port < 65536;
+             try_port++) {
+            addr.sin_port = htons((uint16_t)try_port);
+            if (bind(g_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                if (try_port != g_cfg.port)
+                    log_info("端口 %d 已被占用，自动改用 %d", g_cfg.port, try_port);
+                g_cfg.port = try_port;
+                bound = 1;
+                break;
+            }
+            if (errno != EADDRINUSE) {
+                log_info("bind 端口 %d 失败: %s", try_port, strerror(errno));
+                goto cleanup_all;
+            }
+        }
+        if (!bound) {
+            log_info("从 %d 开始连续 20 个端口都被占用，启动失败", g_cfg.port);
+            goto cleanup_all;
+        }
     }
 
     if (listen(g_listen_fd, BACKLOG) < 0) {
@@ -1082,6 +1175,9 @@ cleanup_all:
         close(g_listen_fd);
         g_listen_fd = -1;
     }
+
+    /* 6. 关闭字符设备上报与统计文件 */
+    driver_close();
 
     log_info("功能进程退出，返回值 %d（%d 表示请求主进程重启）", g_child_ret, CHILD_EXIT_RESTART);
     return g_child_ret;

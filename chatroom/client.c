@@ -96,6 +96,25 @@ static int connect_server(const char *ip, int port)
         return -1;
     }
 
+    /*
+     * 让内核为本机自动选择一个未被占用的端口作为源端口：
+     * bind 到端口 0 之后用 getsockname 取回实际分配的端口号并打印。
+     */
+    {
+        struct sockaddr_in local;
+        socklen_t llen = sizeof(local);
+
+        memset(&local, 0, sizeof(local));
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_ANY);
+        local.sin_port = 0;
+        if (bind(fd, (struct sockaddr *)&local, sizeof(local)) == 0 &&
+            getsockname(fd, (struct sockaddr *)&local, &llen) == 0) {
+            printf("本机自动分配的源端口: %u\n", (unsigned)ntohs(local.sin_port));
+            fflush(stdout);
+        }
+    }
+
     if (connect(fd, (struct sockaddr *)&srv, sizeof(srv)) < 0) {
         fprintf(stderr, "无法连接服务器 %s:%d（%s）\n", ip, port, strerror(errno));
         close(fd);
@@ -446,6 +465,7 @@ static int send_file_upload(int fd, const char *nick, const char *target, const 
 int client_start(const char *ip, int port)
 {
     char name[NAME_LEN];
+    char pass[PASS_LEN];
     char line[TEXT_LEN];
     chat_msg_t msg;
     pthread_t tid;
@@ -454,13 +474,73 @@ int client_start(const char *ip, int port)
 
     signal(SIGPIPE, SIG_IGN); /* 服务器断开后写入会触发 SIGPIPE，忽略即可 */
 
-    /* 连接并登录；若昵称被占用，服务器会断开，客户端重新连接后再试 */
+    /* 连接并登录；昵称被占用或密码错误时服务器会断开，客户端重新连接后再试 */
     while (1) {
         fd = connect_server(ip, port);
         if (fd < 0)
             return -1;
 
         printf("已连接服务器 %s:%d\n", ip, port);
+
+        /* 登录前先选：已有账号登录，还是注册新账号 */
+        while (1) {
+            char choice[16];
+
+            printf("请选择：1-登录  2-注册新账号\n> ");
+            fflush(stdout);
+            if (fgets(choice, sizeof(choice), stdin) == NULL) {
+                close(fd);
+                return -1;
+            }
+            trim(choice);
+
+            if (strcmp(choice, "2") == 0) {
+                char reg_name[NAME_LEN];
+                char reg_pass[PASS_LEN];
+                chat_msg_t rmsg;
+
+                printf("注册用户名（不超过 %d 个字符，不含空格）: ", NAME_LEN - 1);
+                fflush(stdout);
+                if (fgets(reg_name, sizeof(reg_name), stdin) == NULL) {
+                    close(fd);
+                    return -1;
+                }
+                trim(reg_name);
+
+                printf("设置密码（不超过 %d 个字符）: ", PASS_LEN - 1);
+                fflush(stdout);
+                if (fgets(reg_pass, sizeof(reg_pass), stdin) == NULL) {
+                    close(fd);
+                    return -1;
+                }
+                trim(reg_pass);
+
+                memset(&rmsg, 0, sizeof(rmsg));
+                rmsg.type = MSG_REG;
+                snprintf(rmsg.from, NAME_LEN, "%s", reg_name);
+                snprintf(rmsg.text, TEXT_LEN, "%s", reg_pass);
+                if (client_send(fd, &rmsg) < 0) {
+                    printf("注册请求发送失败\n");
+                    close(fd);
+                    return -1;
+                }
+
+                memset(&rmsg, 0, sizeof(rmsg));
+                if (msg_recv(fd, &rmsg) <= 0) {
+                    printf("注册失败：服务器无响应\n");
+                    close(fd);
+                    return -1;
+                }
+                rmsg.text[TEXT_LEN - 1] = '\0';
+                printf("[系统] %s\n", rmsg.text);
+                continue; /* 注册完回到菜单，选 1 登录 */
+            }
+
+            if (strcmp(choice, "1") == 0)
+                break;
+
+            printf("请输入 1 或 2\n");
+        }
 
         while (1) {
             printf("请输入昵称（不超过 %d 个字符，不含空格）: ", NAME_LEN - 1);
@@ -475,9 +555,24 @@ int client_start(const char *ip, int port)
             printf("昵称不能为空\n");
         }
 
+        /* 输入密码：登录时放在 msg.text 中发给服务器校验 */
+        while (1) {
+            printf("请输入密码（不超过 %d 个字符）: ", PASS_LEN - 1);
+            fflush(stdout);
+            if (fgets(pass, sizeof(pass), stdin) == NULL) {
+                close(fd);
+                return -1;
+            }
+            trim(pass);
+            if (pass[0] != '\0')
+                break;
+            printf("密码不能为空\n");
+        }
+
         memset(&msg, 0, sizeof(msg));
         msg.type = MSG_LOGIN;
         snprintf(msg.from, NAME_LEN, "%s", name);
+        snprintf(msg.text, TEXT_LEN, "%s", pass);
         if (client_send(fd, &msg) < 0) {
             printf("登录请求发送失败\n");
             close(fd);
@@ -497,7 +592,7 @@ int client_start(const char *ip, int port)
             break; /* 登录成功 */
         }
 
-        printf("登录失败：%s，请重新连接后换一个昵称\n", msg.text);
+        printf("登录失败：%s，请重新连接后再试\n", msg.text);
         close(fd);
     }
 

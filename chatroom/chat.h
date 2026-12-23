@@ -38,6 +38,14 @@
 #define PATH_LEN 256      /* 文件路径长度 */
 #define FILE_NAME_LEN 128 /* 文件名长度（含 '\0'） */
 #define FILE_CHUNK_LEN TEXT_LEN /* 文件数据块最大长度（复用 text 缓冲区存放二进制数据） */
+#define PASS_LEN 64       /* 密码长度（含 '\0'） */
+
+/* 账号数据库、日志与统计文件的路径（相对于服务器工作目录） */
+#define DATA_DIR "data"               /* 账号数据库目录 */
+#define LOG_DIR "logs"                /* 聊天记录目录 */
+#define USER_DB "data/chat.db"        /* SQLite3 数据库：保存账号信息 */
+#define STATS_FILE "data/stats.txt"   /* 在线人数、消息总数、运行时长 */
+#define CHATSTAT_DEV "/dev/chatstat"  /* 字符设备驱动节点（可选，打不开时自动降级） */
 
 /* 功能子进程的返回值：主进程据此决定“重启”还是“整体退出” */
 #define CHILD_EXIT_NORMAL 0    /* 正常退出，主进程结束 */
@@ -45,7 +53,7 @@
 
 /* 消息类型 */
 typedef enum {
-    MSG_LOGIN = 1,    /* 客户端 -> 服务器：登录，昵称放在 from 中 */
+    MSG_LOGIN = 1,    /* 客户端 -> 服务器：登录，昵称在 from，密码在 text */
     MSG_LOGIN_ACK,    /* 服务器 -> 客户端：登录成功 */
     MSG_GROUP,        /* 群聊消息 */
     MSG_PRIVATE,      /* 私聊消息，目标昵称放在 to 中 */
@@ -62,7 +70,9 @@ typedef enum {
     MSG_FILE_REJECT,  /* 服务器 -> 客户端：上传被拒绝及原因 */
     MSG_FILE_GET,     /* 客户端 -> 服务器：请求下载服务器上的文件 */
     MSG_FILE_NOTIFY,  /* 服务器 -> 客户端：文件上传/接收通知 */
-    MSG_LOGOUT        /* 客户端 -> 服务器：退出登录 */
+    MSG_LOGOUT,       /* 客户端 -> 服务器：退出登录 */
+    MSG_REG,          /* 客户端 -> 服务器：注册账号，from=用户名，text=密码 */
+    MSG_REG_ACK       /* 服务器 -> 客户端：注册成功回执 */
 } msg_type_t;
 
 /* 统一的消息结构体：所有通信都收发该结构体 */
