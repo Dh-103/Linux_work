@@ -9,8 +9,9 @@ CC      = gcc
 CFLAGS  = -Wall -Wextra -O2 -pthread
 LDLIBS  = -lsqlite3
 TARGET  = chatroom
-OBJS    = main.o server.o client.o config.o log.o list.o queue.o storage.o
-HEADERS = chat.h config.h log.h list.h queue.h storage.h
+OBJS    = main.o main_core.o server.o client.o config.o log.o list.o queue.o \
+          storage.o thread_map.o
+HEADERS = chat.h config.h log.h list.h queue.h storage.h main_core.h thread_map.h
 
 all: check-sqlite $(TARGET)
 	@chmod +x scripts/*.sh 2>/dev/null || true

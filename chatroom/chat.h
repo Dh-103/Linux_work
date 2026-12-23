@@ -1,14 +1,17 @@
 /*
  * chat.h —— 多人聊天室系统公共定义
  *
- * 系统由以下源码组成：
- *   main.c    程序入口，分发 server / client 子命令（最终只生成一个可执行文件 chatroom）
- *   config.c  读取服务器配置文件
- *   log.c     线程安全的日志（终端 + 日志文件）
- *   list.c    在线用户链表
- *   queue.c   消息队列（互斥锁 + 条件变量 + 信号量）
- *   server.c  服务器：主进程 fork 守护 + 功能子进程多线程
- *   client.c  客户端：连接、收线程、心跳线程、命令解析
+ * 系统由以下源码组成（进程/线程框架与课程实验一致）：
+ *   main.c      程序入口，分发 server / client 子命令（最终只生成一个可执行文件 chatroom）
+ *   main_core.c 功能子进程主体：init → thread_create → thread_syn_wait → thread_wait
+ *   thread_map.c 线程矩阵 g_mapTh2Hnd[] 与 thread_syn_* 同步封装
+ *   config.c    读取服务器配置文件
+ *   log.c       线程安全的日志（终端 + 日志文件）
+ *   list.c      在线用户链表
+ *   queue.c     消息队列（互斥锁 + 条件变量 + 信号量）
+ *   storage.c   SQLite3 账号库、聊天日志、统计与字符设备上报
+ *   server.c    服务器：主进程 fork 守护 + 功能子进程多线程
+ *   client.c    客户端：连接、收线程、心跳线程、命令解析
  */
 
 #ifndef CHAT_H
@@ -171,6 +174,12 @@ static inline int msg_recv(int fd, chat_msg_t *msg)
 
 /* server.c：conf_path 为配置文件路径，不存在时使用默认配置 */
 int server_start(const char *conf_path);
+
+/* server.c 提供给 main_core.c 的功能进程生命周期函数 */
+int server_ipc_init(void);      /* 初始化：返回 0 成功，-1 失败 */
+void server_ipc_stop(void);     /* 唤醒阻塞在消息队列 / accept 上的线程 */
+void server_ipc_fini(void);     /* 通知在线用户并释放资源 */
+int server_ipc_exit_code(void); /* 功能进程退出码：0 正常结束，100 请求重启 */
 
 /* client.c：连接服务器并交互 */
 int client_start(const char *ip, int port);

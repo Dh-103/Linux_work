@@ -4,6 +4,11 @@
  * 文档要求最终生成一个可执行文件，因此通过子命令区分服务器与客户端：
  *   ./chatroom server [配置文件路径]
  *   ./chatroom client [服务器IP] [端口]
+ *
+ * 服务器分支的进程模型与课程框架一致：
+ *   main() → server_start()（对应框架 main.c：fork + waitpid 守护）
+ *           → 功能子进程 main_core()（对应框架 main_core.c）
+ *           → thread_create()/thread_wait() 按线程矩阵建线程与回收
  */
 
 #include "chat.h"

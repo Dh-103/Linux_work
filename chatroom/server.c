@@ -1,26 +1,32 @@
 /*
  * server.c —— 多人聊天室服务器
  *
- * 架构（对应报告“研究内容”）：
+ * 架构（与课程《多进程、多线程应用程序框架设计》一致）：
  *   main()
- *     └── server_start(): fork()
+ *     └── server_start(): fork()                       ← 对应框架 main.c 的守护逻辑
  *           ├── 父进程：waitpid 等待子进程，按返回值/信号决定重启还是退出（守护）
- *           └── 功能子进程 child_process():
- *                 ├── 初始化：读取配置、日志、在线用户链表、消息队列（互斥锁+条件变量+信号量）
- *                 ├── listen_thread    ：accept，为每个客户端创建处理线程
- *                 ├── client_thread    ：收消息、解析、把转发任务放进消息队列
- *                 ├── forward_thread   ：从消息队列取任务，群聊/私聊/列表转发
- *                 ├── heartbeat_thread ：扫描在线链表，摘除心跳超时的连接
- *                 ├── console_thread   ：restart / quit 管理命令
- *                 └── 主线程           ：条件变量等待退出请求，收尾释放资源后返回退出码
+ *           └── 功能子进程 main_core():                ← 对应框架 main_core.c
+ *                 ├── server_ipc_init()  ：读取配置、日志、账号库、链表、消息队列、监听套接字
+ *                 ├── thread_create()    ：按线程矩阵 g_mapTh2Hnd[] 创建功能线程
+ *                 │     ├── listen_thread    ：accept，为每个客户端创建处理线程
+ *                 │     ├── forward_thread   ：从消息队列取任务，群聊/私聊/列表转发
+ *                 │     └── heartbeat_thread ：扫描在线链表，摘除超时连接并上报统计
+ *                 ├── client_thread      ：收消息、解析、把转发任务放进消息队列
+ *                 ├── console_thread     ：restart / quit 管理命令（自动置退出标志）
+ *                 ├── thread_syn_wait()  ：阻塞等待退出请求
+ *                 ├── server_ipc_stop()  ：唤醒队列与 accept 上的线程
+ *                 ├── thread_wait()      ：回收所有功能线程
+ *                 └── server_ipc_fini()  ：通知在线用户并释放资源，返回退出码
  */
 
 #include "chat.h"
 #include "config.h"
 #include "list.h"
 #include "log.h"
+#include "main_core.h"
 #include "queue.h"
 #include "storage.h"
+#include "thread_map.h"
 
 #include <limits.h>
 #include <sys/time.h>
@@ -69,14 +75,19 @@ static void on_parent_signal(int sig)
         kill((pid_t)g_child_pid, sig);
 }
 
-/* 线程同步：设置退出标志并唤醒等待在条件变量上的主线程 */
-static void thread_syn_flag_set(int ret)
+/*
+ * 线程同步：记录退出码、置退出标志并唤醒等待在条件变量上的 main_core。
+ * 与课程框架的 sys_quit()/thread_syn_flag_set() 配合工作。
+ */
+static void server_flag_exit(int ret)
 {
     pthread_mutex_lock(&g_mutex);
     g_exit_flag = 1;
     g_child_ret = ret;
     pthread_cond_signal(&g_cond);
     pthread_mutex_unlock(&g_mutex);
+
+    sys_quit(); /* 框架层同步：置位标志并唤醒 thread_syn_wait() */
 }
 
 static int server_is_exiting(void)
@@ -903,9 +914,20 @@ static void *heartbeat_thread(void *arg)
         time_t now;
         client_node_t *p;
 
-        /* 分秒睡眠，便于及时响应退出请求 */
+        /* 分秒睡眠，便于及时响应退出请求（信号由本线程转成框架的退出请求） */
         for (s = 0; s < g_cfg.scan_interval; s++) {
             sleep(1);
+
+            if (g_signal_exit) {
+                log_info("收到退出信号，通知 main_core 结束功能进程");
+                server_flag_exit(CHILD_EXIT_NORMAL);
+                return NULL;
+            }
+            if (g_signal_restart) {
+                log_info("收到重启信号，通知 main_core 重启功能进程");
+                server_flag_exit(CHILD_EXIT_RESTART);
+                return NULL;
+            }
             if (server_is_exiting())
                 return NULL;
         }
@@ -948,11 +970,11 @@ static void *console_thread(void *arg)
 
         if (strcmp(line, "restart") == 0) {
             log_info("收到管理命令 restart，功能进程准备重启");
-            thread_syn_flag_set(CHILD_EXIT_RESTART);
+            server_flag_exit(CHILD_EXIT_RESTART);
             break;
         } else if (strcmp(line, "quit") == 0 || strcmp(line, "exit") == 0) {
             log_info("收到管理命令 quit，聊天服务器准备关闭");
-            thread_syn_flag_set(CHILD_EXIT_NORMAL);
+            server_flag_exit(CHILD_EXIT_NORMAL);
             break;
         } else if (strcmp(line, "help") == 0) {
             printf("管理命令: restart 重启功能进程 / quit 关闭服务器 / help 帮助\n");
@@ -968,18 +990,18 @@ static void *console_thread(void *arg)
 
 /* ---------------- 功能子进程 ---------------- */
 
-static int child_process(void)
+int server_ipc_init(void)
 {
     struct sigaction sa;
-    pthread_t ltid;
-    pthread_t htid;
-    pthread_t ftid;
     pthread_t ctid;
-    int listen_ok = 0;
-    int heartbeat_ok = 0;
-    int forward_ok = 0;
     int on = 1;
     struct sockaddr_in addr;
+
+    /*
+     * 退出同步：把课程框架的 s_syn_ctrl 绑定到本模块的互斥锁、条件变量和
+     * 退出标志上，console 线程经 server_flag_exit() → sys_quit() 唤醒 main_core。
+     */
+    thread_syn_init(&g_mutex, &g_cond, &g_exit_flag);
 
     g_child_pid = getpid();
 
@@ -1015,7 +1037,7 @@ static int child_process(void)
     /* 初始化消息队列：互斥锁 + 条件变量 + 信号量 */
     if (queue_init(&g_queue, g_cfg.queue_capacity) != 0) {
         log_info("初始化消息队列失败");
-        return CHILD_EXIT_NORMAL;
+        return -1;
     }
     g_queue_ready = 1;
     log_info("消息队列初始化完成，容量 %d（信号量统计空槽位）", g_cfg.queue_capacity);
@@ -1023,7 +1045,7 @@ static int child_process(void)
     g_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (g_listen_fd < 0) {
         log_info("创建监听套接字失败: %s", strerror(errno));
-        goto cleanup_all;
+        goto fail;
     }
 
     setsockopt(g_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
@@ -1052,85 +1074,51 @@ static int child_process(void)
             }
             if (errno != EADDRINUSE) {
                 log_info("bind 端口 %d 失败: %s", try_port, strerror(errno));
-                goto cleanup_all;
+                goto fail;
             }
         }
         if (!bound) {
             log_info("从 %d 开始连续 20 个端口都被占用，启动失败", g_cfg.port);
-            goto cleanup_all;
+            goto fail;
         }
     }
 
     if (listen(g_listen_fd, BACKLOG) < 0) {
         log_info("listen 失败: %s", strerror(errno));
-        goto cleanup_all;
+        goto fail;
     }
 
     log_info("聊天服务器已启动，监听 0.0.0.0:%d，最大在线 %d 人（功能进程 pid=%d）",
              g_cfg.port, g_cfg.max_clients, getpid());
     log_info("输入 restart 重启功能进程，输入 quit 关闭服务器");
 
-    if (pthread_create(&ftid, NULL, forward_thread, NULL) != 0) {
-        log_info("创建消息转发线程失败");
-        goto cleanup_all;
-    }
-    forward_ok = 1;
-
-    if (pthread_create(&ltid, NULL, listen_thread, NULL) != 0) {
-        log_info("创建监听线程失败");
-        goto cleanup_all;
-    }
-    listen_ok = 1;
-
-    if (pthread_create(&htid, NULL, heartbeat_thread, NULL) != 0) {
-        log_info("创建心跳线程失败");
-        goto cleanup_all;
-    }
-    heartbeat_ok = 1;
-
     if (pthread_create(&ctid, NULL, console_thread, NULL) == 0)
         pthread_detach(ctid);
 
-    /* 主线程：条件变量等待退出请求（带超时，顺带检查信号标志） */
-    while (1) {
-        struct timespec ts;
-        int stop;
+    /* 其余功能线程由 main_core 通过 thread_create() 按线程矩阵统一创建 */
+    return 0;
 
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += 1;
+fail:
+    return -1;
+}
 
-        pthread_mutex_lock(&g_mutex);
-        if (!g_exit_flag && !g_signal_exit && !g_signal_restart)
-            pthread_cond_timedwait(&g_cond, &g_mutex, &ts);
-        stop = g_exit_flag || g_signal_exit || g_signal_restart;
-        pthread_mutex_unlock(&g_mutex);
+/* ---------------- 功能进程收尾：由 main_core.c 调用 ---------------- */
 
-        if (stop)
-            break;
-    }
-
-    if (g_signal_restart)
-        thread_syn_flag_set(CHILD_EXIT_RESTART);
-    else if (g_signal_exit)
-        thread_syn_flag_set(CHILD_EXIT_NORMAL);
-
+void server_ipc_stop(void)
+{
     log_info("开始关闭聊天服务器...");
 
-cleanup_all:
-    /* 1. 停止消息队列，唤醒并等待转发线程退出 */
+    /* 1. 停止消息队列，唤醒阻塞在 queue_pop 的转发线程 */
     if (g_queue_ready)
         queue_stop(&g_queue);
-    if (forward_ok)
-        pthread_join(ftid, NULL);
 
-    /* 2. 唤醒并等待监听线程退出 */
+    /* 2. 关闭监听套接字，唤醒阻塞在 accept 的监听线程 */
     if (g_listen_fd >= 0)
         shutdown(g_listen_fd, SHUT_RDWR);
-    if (listen_ok)
-        pthread_join(ltid, NULL);
-    if (heartbeat_ok)
-        pthread_join(htid, NULL);
+}
 
+void server_ipc_fini(void)
+{
     /* 3. 通知所有在线用户并断开，清空在线链表 */
     pthread_mutex_lock(&g_mutex);
     {
@@ -1180,7 +1168,28 @@ cleanup_all:
     driver_close();
 
     log_info("功能进程退出，返回值 %d（%d 表示请求主进程重启）", g_child_ret, CHILD_EXIT_RESTART);
+}
+
+int server_ipc_exit_code(void)
+{
     return g_child_ret;
+}
+
+/* ---------------- 线程矩阵入口（供 thread_map.c 使用） ---------------- */
+
+void *srv_thread_listen(void *arg)
+{
+    return listen_thread(arg);
+}
+
+void *srv_thread_forward(void *arg)
+{
+    return forward_thread(arg);
+}
+
+void *srv_thread_heartbeat(void *arg)
+{
+    return heartbeat_thread(arg);
 }
 
 /* ---------------- 主进程：fork + 守护 ---------------- */
@@ -1214,7 +1223,7 @@ int server_start(const char *conf_path)
         return 1;
     }
     if (pid == 0)
-        exit(child_process()); /* 功能子进程 */
+        exit(main_core()); /* 功能子进程：走课程框架的 main_core 流程 */
 
     /* 父进程只做守护：把 SIGINT/SIGTERM/SIGUSR2 转发给功能子进程 */
     signal(SIGPIPE, SIG_IGN);
@@ -1256,7 +1265,7 @@ int server_start(const char *conf_path)
             return 1;
         }
         if (pid == 0)
-            exit(child_process());
+            exit(main_core());
         g_child_pid = pid;
     }
 
