@@ -1,0 +1,22 @@
+[PASS] 服务器启动成功
+[PASS] alice 登录成功
+[PASS] bob 登录成功
+[PASS] 上线广播
+[PASS] 群聊转发
+[PASS] 私聊投递
+[PASS] 私聊回显
+[PASS] 在线用户列表
+[PASS] 群发文件上传成功
+[PASS] 群发文件通知
+[PASS] 群发文件下载完成
+[PASS] 群发文件内容一致
+[PASS] 定向文件上传成功
+[PASS] 定向文件通知
+[PASS] 定向文件下载完成
+[PASS] 定向文件内容一致
+[PASS] 客户端退出登录
+[PASS] 下线广播
+[PASS] SIGUSR2 请求重启
+[PASS] 主进程重新拉起功能子进程
+[PASS] 功能子进程崩溃后自动重启
+全部测试通过！

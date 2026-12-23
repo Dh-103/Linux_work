@@ -1,0 +1,55 @@
+[PASS] 注册新账号成功
+[PASS] 注册后同连接登录成功
+[PASS] 重复注册被拒绝
+[PASS] 非法用户名注册被拒绝('')
+[PASS] 非法用户名注册被拒绝('a b')
+[PASS] 非法用户名注册被拒绝('a:b')
+[PASS] 非法用户名注册被拒绝('a\tb')
+[PASS] 非法密码注册被拒绝(len=0)
+[PASS] 非法密码注册被拒绝(len=64)
+[PASS] 未注册账号登录被拒绝
+[PASS] 密码错误登录被拒绝
+[PASS] 第二个账号登录成功
+[PASS] u1 登录成功
+[PASS] u2 登录成功
+[PASS] 上线广播送达已在线用户
+[PASS] 在线同名重复登录被拒绝
+[PASS] 群聊转发为 UTF-8 文本
+[PASS] 群聊不回显给发送者
+[PASS] 私聊投递给目标
+[PASS] 私聊回显给发送者
+[PASS] 私聊给离线用户返回系统提示
+[PASS] 私聊给自己可收到
+[PASS] 在线用户列表正确
+[PASS] 大文件分块上传成功
+[PASS] 群发文件通知送达其他用户
+[PASS] 大文件下载内容一致
+[FAIL] 重名上传自动改名（应生成 data_1.bin） | ('data.bin', 14)
+[PASS] 重名上传覆盖原文件（缺陷复现）
+[PASS] 定向文件上传成功
+[PASS] 定向文件仅通知目标用户
+[PASS] 定向文件下载内容一致
+[PASS] 定向给离线用户上传被拒绝
+[PASS] 超过 max_file_size 被拒绝
+[PASS] 零字节文件上传被拒绝
+[PASS] 路径穿越文件名被净化为普通文件名
+[PASS] 上传文件仅保存在 upload_dir 内
+[PASS] 路径穿越下载不泄露系统文件
+[PASS] 下载文件名 '..' 被拒绝
+[PASS] 下载不存在文件返回提示
+[PASS] 上传中断后服务器删除未完成文件
+[PASS] 声明大小与实际不符被拒绝
+[PASS] 错误分块序号被拒绝并清理
+[PASS] 退出登录广播下线通知
+[PASS] 聊天日志文件生成并记录了群聊/私聊
+[PASS] 统计文件 data/stats.txt 已生成
+[PASS] SQLite3 账号库保存盐值与散列且非明文密码
+[PASS] SQLite3 账号表包含已注册用户
+[PASS] max_clients=2 时前两个用户登录成功
+[PASS] 超出 max_clients 登录被拒绝
+[PASS] 静默连接在 client_timeout 后被心跳线程断开
+[PASS] 心跳超时日志记录
+[PASS] 发送心跳的连接不会被误判超时
+
+SUMMARY total=52 pass=51 fail=1
+FAILED: 重名上传自动改名（应生成 data_1.bin） ('data.bin', 14)

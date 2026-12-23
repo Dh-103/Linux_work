@@ -1,0 +1,45 @@
+gcc -Wall -Wextra -O2 -pthread -c -o main.o main.c
+gcc -Wall -Wextra -O2 -pthread -c -o main_core.o main_core.c
+gcc -Wall -Wextra -O2 -pthread -c -o server.o server.c
+gcc -Wall -Wextra -O2 -pthread -c -o client.o client.c
+client.c: In function 'client_start':
+client.c:740:41: warning: '%s' directive output may be truncated writing up to 1019 bytes into a region of size 32 [-Wformat-truncation=]
+  721 |             char *target = line + 4;
+      |                   ~~~~~~                 
+......
+  740 |             snprintf(msg.to, NAME_LEN, "%s", target);
+      |                                         ^~
+In file included from /usr/include/stdio.h:894,
+                 from chat.h:26,
+                 from client.c:10:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:71:10: note: '__builtin_snprintf' output between 1 and 1020 bytes into a destination of size 32
+   71 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   72 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   73 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+client.c:712:53: warning: '%s' directive output may be truncated writing up to 1018 bytes into a region of size 128 [-Wformat-truncation=]
+  702 |             char *fname = line + 5;
+      |                   ~~~~~                              
+......
+  712 |             snprintf(msg.file_name, FILE_NAME_LEN, "%s", fname);
+      |                                                     ^~
+In file included from /usr/include/stdio.h:894,
+                 from chat.h:26,
+                 from client.c:10:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:71:10: note: '__builtin_snprintf' output between 1 and 1019 bytes into a destination of size 128
+   71 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   72 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   73 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+gcc -Wall -Wextra -O2 -pthread -c -o config.o config.c
+gcc -Wall -Wextra -O2 -pthread -c -o log.o log.c
+gcc -Wall -Wextra -O2 -pthread -c -o list.o list.c
+gcc -Wall -Wextra -O2 -pthread -c -o queue.o queue.c
+gcc -Wall -Wextra -O2 -pthread -c -o storage.o storage.c
+gcc -Wall -Wextra -O2 -pthread -c -o thread_map.o thread_map.c
+gcc -Wall -Wextra -O2 -pthread -o chatroom main.o main_core.o server.o client.o config.o log.o list.o queue.o storage.o thread_map.o -lsqlite3
+EXIT=0

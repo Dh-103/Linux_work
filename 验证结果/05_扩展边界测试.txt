@@ -1,0 +1,14 @@
+[PASS] 持久化准备：上传文件成功
+[PASS] 服务完全重启后账号仍可登录（SQLite3 持久化）
+[PASS] 服务完全重启后已上传文件仍可下载
+[PASS] 重复上传缺陷复现准备：首次上传成功
+[PASS] 首次上传文件内容正确
+[FAIL] 重名上传被中断后原文件仍应保留 | exists=False content=None
+[INFO] queue_capacity=1 下 6 客户端各连发 60 条群聊：收到“服务器繁忙（队列已满）”提示 322 次，转发成功消息读数 [31, 37, 35, 27, 36, 24]
+[PASS] 小容量队列压力下服务器保持响应（/list 正常）
+[PASS] 队列满时触发“服务器繁忙”提示（代码路径实测）
+[PASS] 文件大小恰好等于 max_file_size 时允许上传
+[PASS] 文件大小超过 max_file_size 1 字节时被拒绝
+
+SUMMARY total=10 pass=9 fail=1
+FAILED: 重名上传被中断后原文件仍应保留 exists=False content=None

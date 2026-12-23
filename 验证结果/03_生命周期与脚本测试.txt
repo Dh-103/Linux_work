@@ -1,0 +1,28 @@
+[PASS] 控制台 help 命令
+[PASS] 控制台未知命令提示
+[PASS] 控制台 restart 命令重启功能子进程
+[PASS] 控制台 quit 命令优雅关闭整个服务
+[PASS] SIGTERM 由主进程转发给功能子进程并优雅退出
+[PASS] 端口被占用时自动顺延到 19221
+[PASS] 配置文件缺失时使用默认配置并监听 8888
+[PASS] scripts/start.sh 后台启动服务器
+[PASS] scripts/status.sh 显示运行状态与统计
+[PASS] scripts/stress_test.sh 30 并发客户端压测（total_logins=30 total_msgs=8）
+[INFO] 压测脚本客户端发送 /quit 后立即关闭连接，total_msgs 仅统计到被转发线程处理的消息（本次 8/30）
+[PASS] 压测 30 个客户端均登录成功
+[PASS] 压测客户端无连接失败/登录失败
+[INFO] 压测期间收到服务器关闭通知/对端关闭提示的客户端数: 1
+[PASS] scripts/stop.sh 停止服务器
+[PASS] scripts/log_rotate.sh 压缩过期聊天日志
+[PASS] scripts/package.sh 生成包含源码/可执行文件/脚本/驱动的交付包
+[PASS] scripts/build.sh 清理并重新编译
+[PASS] scripts/deploy.sh 一键编译并启动服务器
+[INFO] make driver 结果（容器内无内核头文件时可接受）:
+        make[2]: *** /lib/modules/6.18.40.1-microsoft-standard-WSL2/build: No such file or directory.  Stop.
+        make[2]: Leaving directory '/work/driver'
+        make[1]: *** [Makefile:10: all] Error 2
+        make[1]: Leaving directory '/work/driver'
+        make: *** [Makefile:37: driver] Error 2
+[INFO] driver/Makefile 带 UTF-8 BOM
+
+SUMMARY total=17 pass=17 fail=0
